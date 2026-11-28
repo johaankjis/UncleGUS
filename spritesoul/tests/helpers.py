@@ -68,8 +68,12 @@ class Checkpointer:
         shutil.copytree(cp_dir, local_dir)
 
 
-def scenario_rollback(root, *, fork=False, wipe=False, event_cap=1000):
+def scenario_rollback(root, *, fork=False, wipe=False, event_cap=1000,
+                      store=None):
     """Build a machine whose next reconcile() must handle a rollback.
+
+    ``store``: a store to use instead of a fresh FakeRedis (e.g. a
+    PathEmulatorStore, to run the scenario over the path wire).
 
     * plain:  local [1,2,3] vs store [1..3, invite4, invite5]  -> ROLLED_BACK
     * fork:   local [1,2,3, forked4'] vs store [1..3, invite4, invite5]
@@ -81,7 +85,7 @@ def scenario_rollback(root, *, fork=False, wipe=False, event_cap=1000):
     """
     clock = SteadyClock()
     home = Path(root) / "home"
-    store = FakeRedis()
+    store = store if store is not None else FakeRedis()
     soul = Soul(name="gus", local_dir=home, store=store, clock=clock,
                 event_cap=event_cap)
     soul.reconcile()  # NEWBORN

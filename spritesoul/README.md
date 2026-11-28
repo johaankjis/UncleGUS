@@ -44,6 +44,48 @@ and only accepts per-command paths:
   and sorted-set commands; no pipelines, scripts, transactions or admin).
   **HKEYS is rejected**, so the path wire transparently emulates it with
   `hgetall` and extracts the field names client-side.
+* **HSETNX is rejected too** (verified on the real connector: HTTP 403),
+  so the path wire emulates it with an atomic **claim key**:
+
+  ```
+  HSETNX h f v          (path wire)
+  -> SET  {h}:claim:{f}  v    NX     <- the write-once decision:
+  |                                      the connector runs this atomically
+  |- won  ("OK"):     HSET h f v            -> return 1
+  `- lost (null):     GET  {claim}          -> the winner's value
+                      HGET h f
+                      `- field missing (the winner crashed between its
+                         claim and its HSET): HSET h f {claimed} -- a
+                         repair with the WINNER'S OWN VALUE, never the
+                         caller's; concurrent repairs write identical
+                         bytes                          -> return 0
+  ```
+
+  The observable semantics are real HSETNX's: a crashed winner retrying its
+  own value gets `0` and finds its event byte-identical (the id comparison
+  `_mirror_event` does holds); a different writer gets `0`, reads the
+  winner's event, and reports a fork. A claim key that vanishes between the
+  `SET ... NX` and the `GET` (it existed, now it does not) retries the whole
+  protocol once — after a vanish a fresh claim may legitimately win — then
+  raises `SoulUnavailable`; it never loops. A failure between a won claim
+  and its `HSET` also raises: the claim stays behind as the repair anchor,
+  and the next attempt takes the lost-claim lane and finishes the write.
+
+* **HDEL** goes out as itself, and the pruned fields' claim keys
+  (`{h}:claim:{f}`) are deleted right AFTER it — so a pruned field can be
+  written again, like on real Redis. A crash between the HDEL and the DEL
+  leaves claims behind, the conservative side: spritesoul never HSETNXes
+  below the store's held window, so a stale claim is only ever observed on
+  a field nothing legitimately re-writes (and a lost claim there merely
+  repairs the old winner's value back in).
+
+Claim keys are plain string keys *outside* the events hash: they never
+appear in the hash's `HGETALL`/`HKEYS` results.
+
+Invalid input on the path wire — a non-list command, an empty or blank
+command name, an empty path-segment argument, or an empty LAST argument
+(a 0-byte body is indistinguishable from no body) — raises
+`SoulUnavailable` before any request is sent.
 
 **`"auto"`** (default) decides deterministically, with no network probe:
 `"path"` if the base URL's path contains `/v1/gateway/` (a Sprites gateway

@@ -2,7 +2,9 @@
 Both scenarios are built the realistic way: restore an old checkpoint, then
 record new events while the store is degraded, then let the store come back."""
 
-from spritesoul import Soul
+import pytest
+
+from spritesoul import FakeRedis, Soul
 
 from helpers import (
     SteadyClock,
@@ -11,11 +13,19 @@ from helpers import (
     make_soul,
     scenario_rollback,
 )
+from test_store_upstash_path import PathEmulatorStore
+
+# the path wire (UpstashRedis + the Fly-connector emulator) speaks the
+# same write-once HSETNX semantics as FakeRedis, so the fork scenarios must
+# hold identically over both stores.
+STORES = [FakeRedis, PathEmulatorStore]
 
 
-def test_fork_local_behind_store(tmp_path):
+@pytest.mark.parametrize("store_cls", STORES)
+def test_fork_local_behind_store(tmp_path, store_cls):
     """local [1,2,3, forked4'] vs store [1,2,3, invite4, invite5]"""
-    home, store, forked, clock = scenario_rollback(tmp_path, fork=True)
+    home, store, forked, clock = scenario_rollback(
+        tmp_path, fork=True, store=store_cls())
     soul = make_soul(home, store, clock)
     r = soul.reconcile()
 

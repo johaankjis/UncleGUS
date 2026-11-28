@@ -4,7 +4,9 @@ windows at every store command, restarts, pruning, and write-once history
 
 import shutil
 
-from spritesoul import Soul
+import pytest
+
+from spritesoul import FakeRedis, Soul
 
 from helpers import (
     Checkpointer,
@@ -15,11 +17,18 @@ from helpers import (
     raw_get,
     scenario_rollback,
 )
+from test_store_upstash_path import PathEmulatorStore
+
+# every store spritesoul supports end to end: the in-process FakeRedis and
+# the path wire over the Fly-connector emulator (UpstashRedis json-wire
+# transport details are covered by test_store_upstash*.py).
+STORES = [FakeRedis, PathEmulatorStore]
 
 
-def test_rollback_flow_full(tmp_path):
+@pytest.mark.parametrize("store_cls", STORES)
+def test_rollback_flow_full(tmp_path, store_cls):
     home, clock, cp = tmp_path / "home", SteadyClock(), Checkpointer(tmp_path)
-    soul = make_soul(home, clock=clock)
+    soul = make_soul(home, clock=clock, store=store_cls())
     soul.reconcile()
     for i in range(4):
         soul.record("note", {"i": i})
@@ -156,14 +165,18 @@ def test_store_events_write_once_across_rollback(tmp_path):
     assert max(after) > max(snapshot)
 
 
-def test_rollback_crash_windows_at_every_command_index(tmp_path):
+@pytest.mark.parametrize("store_cls", STORES)
+def test_rollback_crash_windows_at_every_command_index(tmp_path, store_cls):
     """Invariant 4: break the store at every command index of rollback
     handling; after recovery there is exactly one restores record and a
-    consistent state."""
+    consistent state. Parametrized over the path wire too: every crash
+    index there also tears the emulated HSETNX claim protocol, and the
+    recovery must still heal exactly like real HSETNX would."""
     for k in range(24):
         root = tmp_path / f"k{k}"
         root.mkdir()
-        home, store, forked, clock = scenario_rollback(root)
+        home, store, forked, clock = scenario_rollback(
+            root, store=store_cls())
         clock.advance(11.0)  # rd gets a later ts than the old heartbeat
         base = store.calls
         store.fail_after = base + k
