@@ -90,6 +90,8 @@ scripts/sim_rollback.sh restore      # put the old disk back       (~ sprite res
 #   start Gus: he is SHOOK and the memory panel lists what was erased
 ```
 
+**On a real Fly Sprite (M3A):** follow [`docs/M3A_SPRITE_VALIDATION.md`](docs/M3A_SPRITE_VALIDATION.md) (preflight, `scripts/sprite/deploy.sh`, `scripts/sprite/validate_m3a.py`).
+
 > **Simulated vs real.** The local demo copies a directory; it validates reconciliation logic, not Fly
 > infrastructure. The real check is `sprite checkpoint create` / `sprite restore` on a Sprite with
 > `REDIS_GATEWAY` pointing at Upstash (see `docs/10_SPRITES_OPS.md`), which has not been run yet.

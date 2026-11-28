@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Deploy one exact commit of Uncle Gus to an EXISTING Fly Sprite (run on your machine).
+#
+#   SPRITE=uncle-gus-m3a REDIS_GATEWAY=https://api.sprites.dev/v1/gateway/... \
+#   SOUL_NAME=gus_m3a_$(date -u +%Y%m%d%H%M) scripts/sprite/deploy.sh [GIT_SHA]
+#
+# Does NOT create the Sprite (do that explicitly: `sprite create <name> --skip-console`).
+# Ships the code with `git archive` + `sprite file push` (no git push needed); the
+# tarball carries DEPLOYED_SHA so the Sprite can report exactly what runs.
+# Optional env: REDIS_PIPELINE (auto|on|off), OLLAMA_GATEWAY, GUS_MODEL, SPRITE_BIN.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+SPRITE_BIN="${SPRITE_BIN:-sprite}"
+: "${SPRITE:?SPRITE (the Sprite name) is required}"
+: "${REDIS_GATEWAY:?REDIS_GATEWAY (Upstash connector gateway URL) is required}"
+: "${SOUL_NAME:?SOUL_NAME is required, e.g. gus_m3a_<timestamp>}"
+SHA="$(git rev-parse "${1:-HEAD}")"
+command -v "$SPRITE_BIN" >/dev/null || { echo "sprite CLI not found (curl -fsSL https://sprites.dev/install.sh | sh)" >&2; exit 1; }
+
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+echo "== package $SHA"
+git archive --format=tar -o "$WORK/app.tar" "$SHA" -- . ':(exclude)web/assets/source'
+echo "$SHA" > "$WORK/DEPLOYED_SHA"
+tar -rf "$WORK/app.tar" -C "$WORK" DEPLOYED_SHA
+gzip -9 "$WORK/app.tar"
+ls -l "$WORK/app.tar.gz"
+
+echo "== check the Sprite exists (this script never creates one)"
+"$SPRITE_BIN" exec -s "$SPRITE" -- true
+
+echo "== push"
+"$SPRITE_BIN" file push -s "$SPRITE" "$WORK/app.tar.gz" /home/sprite/uncle-gus.tgz
+"$SPRITE_BIN" file push -s "$SPRITE" scripts/sprite/install_on_sprite.sh /home/sprite/install_on_sprite.sh
+"$SPRITE_BIN" file push -s "$SPRITE" scripts/sprite/preflight_gateway.py /home/sprite/preflight_gateway.py
+"$SPRITE_BIN" file push -s "$SPRITE" scripts/sprite/soul_inspect.py /home/sprite/soul_inspect.py
+
+echo "== install + register service"
+ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
+if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENVS="${ENVS},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
+"$SPRITE_BIN" exec -s "$SPRITE" --env "$ENVS" -- bash /home/sprite/install_on_sprite.sh
+echo "deployed $SHA to $SPRITE (soul: $SOUL_NAME)"

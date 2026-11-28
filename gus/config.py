@@ -39,6 +39,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _choice(name: str, allowed: tuple[str, ...], default: str) -> str:
+    value = os.environ.get(name, "").strip().lower()
+    return value if value in allowed else default
+
+
 def _positive(value, default):
     """Zero or negative (e.g. GUS_TICK_S=0 would spin the sensor loop) => default."""
     return value if value > 0 else default
@@ -68,6 +73,7 @@ class Config:
     soul_name: str = "gus"
     redis_gateway: str | None = None
     redis_timeout_s: float = 5.0
+    redis_pipeline: str = "auto"  # auto | on | off (Upstash /pipeline via the gateway)
     soul_store_file: Path | None = None
     heartbeat_s: float = 10.0
     shook_s: float = 300.0
@@ -121,6 +127,7 @@ class Config:
             soul_name=os.environ.get("SOUL_NAME", "").strip() or "gus",
             redis_gateway=os.environ.get("REDIS_GATEWAY", "").strip() or None,
             redis_timeout_s=_positive(_env_float("REDIS_TIMEOUT", 5.0), 5.0),
+            redis_pipeline=_choice("REDIS_PIPELINE", ("auto", "on", "off"), "auto"),
             soul_store_file=(Path(os.environ["SOUL_STORE_FILE"]).expanduser()
                              if os.environ.get("SOUL_STORE_FILE", "").strip() else None),
             heartbeat_s=_positive(_env_float("GUS_HEARTBEAT_S", 10.0), 10.0),

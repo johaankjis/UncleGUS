@@ -2,6 +2,13 @@
 
 Facts below come from docs.fly.io/sprites as of Nov 2026. Re-check anything marked VERIFY.
 
+> **Verified 2026-11-28 for M3A:** see `docs/M3A_SPRITE_VALIDATION.md` (the runbook actually used).
+> Corrections to this page: copy files with `sprite file push [-s S] <src> <dest>` (no `cp`);
+> `sprite checkpoint create` prints `Checkpoint created: v<N>` (ids v0, v1, ...); restore is
+> `sprite restore v<N>` (async; services come back like a cold boot); service logs live in
+> `/.sprite/logs/services/<name>.log`; public URL is `sprite url update --auth public`
+> (or `sprite config update --url-auth public`).
+
 ## Mental model
 
 ```

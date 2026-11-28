@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Run INSIDE the Sprite (deploy.sh pushes and runs it). Installs one exact commit of
+# Uncle Gus from /home/sprite/uncle-gus.tgz and (re)registers the `gus` service.
+#
+# Required env: REDIS_GATEWAY, SOUL_NAME
+# Optional env: REDIS_PIPELINE (auto|on|off, default auto), OLLAMA_GATEWAY, GUS_MODEL,
+#               GUS_HOME (default /home/sprite/.gus), APP_DIR (default /home/sprite/uncle-gus)
+set -euo pipefail
+: "${REDIS_GATEWAY:?REDIS_GATEWAY is required (Upstash connector gateway URL)}"
+: "${SOUL_NAME:?SOUL_NAME is required (fresh name per validation run)}"
+APP_DIR="${APP_DIR:-/home/sprite/uncle-gus}"
+GUS_HOME="${GUS_HOME:-/home/sprite/.gus}"
+TARBALL="${TARBALL:-/home/sprite/uncle-gus.tgz}"
+
+echo "== unpack $(tar -xzOf "$TARBALL" DEPLOYED_SHA 2>/dev/null || echo '?') into $APP_DIR"
+rm -rf "$APP_DIR.new" && mkdir -p "$APP_DIR.new"
+tar -xzf "$TARBALL" -C "$APP_DIR.new"
+if [ -d "$APP_DIR/.venv" ]; then mv "$APP_DIR/.venv" "$APP_DIR.new/.venv"; fi  # reuse deps
+rm -rf "$APP_DIR" && mv "$APP_DIR.new" "$APP_DIR"
+cd "$APP_DIR"
+
+echo "== python deps"
+if [ ! -x .venv/bin/python ]; then
+  if ! python3 -m venv .venv 2>/dev/null; then          # some images lack ensurepip
+    rm -rf .venv && python3 -m venv --without-pip .venv
+    curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python - -q
+  fi
+fi
+.venv/bin/python -m pip install -q --upgrade pip
+.venv/bin/python -m pip install -q -r requirements.txt
+.venv/bin/python -c "import fastapi, httpx, uvicorn, spritesoul, gus.main; print('imports ok')"
+
+echo "== service"
+mkdir -p "$GUS_HOME"
+ENV="MOCK_CONNECTORS=0,REDIS_GATEWAY=${REDIS_GATEWAY},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
+ENV="${ENV},SOUL_NAME=${SOUL_NAME},GUS_HOME=${GUS_HOME}"
+if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENV="${ENV},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "$GUS_HOME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}"; do
+  case "$v" in *,*) echo "env value contains a comma (sprite-env --env is comma-separated): $v" >&2; exit 2 ;; esac
+done
+sprite-env services delete gus >/dev/null 2>&1 || true
+sprite-env services create gus \
+  --cmd "$APP_DIR/.venv/bin/python" \
+  --args "-m,uvicorn,gus.main:app,--host,0.0.0.0,--port,8080" \
+  --dir "$APP_DIR" --http-port 8080 --env "$ENV" --no-stream
+
+echo "== health"
+for _ in $(seq 60); do
+  if curl -sf http://127.0.0.1:8080/api/health >/dev/null; then
+    curl -s http://127.0.0.1:8080/api/state | .venv/bin/python -c '
+import json, sys
+s = json.load(sys.stdin)
+print("state:", json.dumps({k: s[k] for k in ("mood", "seq", "degraded", "memory")}))'
+    exit 0
+  fi
+  sleep 1
+done
+echo "Gus did not become healthy; last log lines:" >&2
+tail -n 50 /.sprite/logs/services/gus.log >&2 || true
+exit 1
