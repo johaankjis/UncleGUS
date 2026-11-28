@@ -1,0 +1,106 @@
+# spritesoul — roll back the machine, not the memory
+
+Sprite checkpoints snapshot the filesystem. Great for undo — but your agent
+gets amnesia: it repeats the mistake that got it restored, re-does real world
+actions because the record was rolled back too, and never learns anything.
+
+`spritesoul` keeps a seq-numbered event journal on disk (**inside** the
+checkpoint) and mirrors it to an external store (**outside** it — Upstash
+Redis via a Sprites gateway URL, or any Redis-like backend). On boot,
+`reconcile()` compares the two and tells you what happened.
+
+Gus is the demo; this library is the product. Stdlib + `httpx` only, nothing
+Gus-specific.
+
+## Quick start
+
+```python
+from spritesoul import Soul, FakeRedis, UpstashRedis
+
+store = UpstashRedis("https://api.sprites.dev/v1/gateway/upstash/<conn>")
+# offline / tests:
+store = FakeRedis()                      # in memory
+store = FakeRedis(path="/tmp/ext.json")  # same, survives process restarts
+                                        # (keep the file OUTSIDE local_dir!)
+
+soul = Soul(name="gus", local_dir="/home/sprite/.gus", store=store)
+
+r = soul.reconcile()          # once at startup; never raises
+if r.kind == "ROLLED_BACK":
+    for ev in r.lost_events:  # exactly what the restore erased
+        ...
+    soul.add_lesson("Never install fancy_gravy again.")
+
+soul.record("wrote_note", {"title": "Ode to Gravy"})
+soul.lessons()                # survives every rollback
+```
+
+Store keys (prefix `soul:<name>:`): `seq`, `events` (HASH, write-once per
+seq), `heartbeat`, `boot`, `lessons`, `restores`, `restore_ids`. The
+`soul:<name>:once:*` namespace stays free for M3's idempotent action guard.
+
+## Reconcile outcomes
+
+| local | store | kind | heals by |
+|---|---|---|---|
+| none | none | `NEWBORN` | nothing destructive; writes boot + heartbeat |
+| none | N | `REINCARNATED` | lost = all events still held; `rollback_detected` event |
+| L | N, same event at L, L==N | `COLD_WAKE` | `asleep_for = now − heartbeat` |
+| L | N, same event at L, L<N | `ROLLED_BACK` | lost = L+1..N, one `restores` record |
+| L | N, same event at N, L>N | `RESYNC` | pushes N+1..L up (write-once) |
+| L | N, ids differ at min(L,N) | `ROLLED_BACK`, `diverged=True` | lost = store tail after the fork; local-only events re-recorded under new seqs with `data.origin_seq`/`origin_id` |
+| any | store error | `DEGRADED` | journal keeps writing locally; `retry()`/next reconcile recovers |
+
+## Rollback handling, in order (crash-safe at every step)
+
+1. **local:** a `rollback_detected` event (seq = max(local, store)+1) carrying
+   `{restore_id, lost_from, lost_to, lost_count, lost_kinds, diverged}` —
+   this line is the durable memo of the deterministic `restore_id`.
+2. **store:** the same event, `HSETNX` + `SET seq`.
+3. **store:** one `restores` record — appended only after scanning the list
+   confirms it is not there yet, so a torn `RPUSH`/`SADD` pipeline can never
+   duplicate it; `new_detection=True` only on that first completion.
+4. divergent local events are re-recorded under fresh seqs (nothing dropped).
+5. boot + heartbeat updated, events pruned to `event_cap`.
+
+Any interrupted reconcile resumes from the `rollback_detected` event and
+reproduces the same `restore_id`, so a rollback is reported **exactly once**
+no matter where it crashed.
+
+## Guarantees
+
+1. **Monotonic seqs, never reused** — after a rollback is handled, the next
+   local seq is above every seq the store has ever held.
+2. **Local first, then store** — an event is fsynced to disk before any
+   store write; a crash in between reads as `RESYNC`, never a false alarm.
+3. **Write once externally** — a seq in the store's `events` hash is never
+   overwritten or deleted (only `event_cap` pruning removes, oldest-first).
+   A colliding different id at a seq is divergence, never an overwrite.
+4. **Reconcile is idempotent** — repeated reconciles, restarts, or crashes
+   mid-handling yield exactly one `restores` record per rollback
+   (deterministic `restore_id` + `restore_ids` set + list-scan dedupe).
+5. **Divergence detected by event id** at the shared head, both directions
+   (local behind or ahead of the store); forked local events are preserved
+   via re-recorded copies.
+6. **Torn writes tolerated** — a corrupt last journal line, or a `seq` file
+   disagreeing with the journal, never crashes: the last valid event wins.
+7. **Degraded mode** — store failures never raise to callers; the journal
+   keeps recording; `retry()`/next reconcile resyncs everything missed.
+
+## Local testing
+
+```bash
+python -m pytest spritesoul/tests -q     # offline, fast, no network
+```
+
+`FakeRedis` is the in-memory store: `FakeRedis(path=...)` persists across
+processes, and `fail_after=`/`fail_when=` break the store between any two
+commands so tests can crash it at every step of `record()` and of rollback
+handling, then assert recovery. `UpstashRedis` request/response format and
+error mapping are tested with `httpx.MockTransport`.
+
+## What's next
+
+`once()` (M3): a `HSETNX`-based action ledger under `soul:<name>:once:*`
+that makes real-world side effects (emails, payments) idempotent across
+restores. The key namespace is already reserved.
