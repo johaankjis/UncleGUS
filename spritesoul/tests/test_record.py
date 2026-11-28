@@ -4,16 +4,25 @@ index, degraded recording, and recovery (invariants 1, 2, 7)."""
 import re
 import shutil
 
+import pytest
+
 from spritesoul import FakeRedis
 
 from helpers import SteadyClock, hash_events, make_soul, raw_get
+from test_store_upstash_path import PathEmulatorStore
+
+# the path wire (UpstashRedis + the Fly-connector emulator) speaks the
+# same write-once HSETNX semantics as FakeRedis, so the record guarantees
+# must hold identically over both stores.
+STORES = [FakeRedis, PathEmulatorStore]
 
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
-def test_record_mirrors_local_and_store(tmp_path):
+@pytest.mark.parametrize("store_cls", STORES)
+def test_record_mirrors_local_and_store(tmp_path, store_cls):
     home, clock = tmp_path / "home", SteadyClock()
-    soul = make_soul(home, clock=clock)
+    soul = make_soul(home, clock=clock, store=store_cls())
     soul.reconcile()
     ev = soul.record("wrote_note", {"title": "Ode to Gravy"})
     assert ev.seq == 1 and ev.kind == "wrote_note"
@@ -37,13 +46,16 @@ def test_record_seq_strictly_monotonic(tmp_path):
     assert len(set(ids)) == 10
 
 
-def test_record_store_failure_at_every_command_index(tmp_path):
+@pytest.mark.parametrize("store_cls", STORES)
+def test_record_store_failure_at_every_command_index(tmp_path, store_cls):
     """Crash the store at each command of record()'s store write; recovery
-    never looks like a rollback and the event lands exactly once."""
+    never looks like a rollback and the event lands exactly once. Over the
+    path wire the injected failures also tear the emulated HSETNX claim
+    protocol at every one of its own command boundaries."""
     for k in range(4):
         home = tmp_path / f"k{k}"
         clock = SteadyClock()
-        soul = make_soul(home, clock=clock)
+        soul = make_soul(home, clock=clock, store=store_cls())
         soul.reconcile()  # NEWBORN
         soul.record("a", {})
         soul.record("b", {})

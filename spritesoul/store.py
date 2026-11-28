@@ -5,8 +5,9 @@ Both implement the same two-call interface consumed by ``Soul``::
     execute(cmd: list) -> Any
     pipeline(cmds: list[list]) -> list[Any]
 
-with Redis command semantics for at least: GET SET INCR DEL HSET HSETNX HGET
-HGETALL HMGET HKEYS HLEN HDEL LPUSH RPUSH LRANGE LTRIM SADD SISMEMBER.
+with Redis command semantics for at least: GET SET (incl. the
+``SET key value NX`` option) INCR DEL HSET HSETNX HGET HGETALL HMGET HKEYS
+HLEN HDEL LPUSH RPUSH LRANGE LTRIM SADD SISMEMBER.
 
 Every failure mode -- network error, timeout, HTTP non-200, ``{"error": ...}``
 -- raises :class:`SoulUnavailable`. Nothing here ever returns a half-success.
@@ -129,7 +130,18 @@ class FakeRedis:
         if op == "GET":
             return self._as_str(self._key(a[0]))
         if op == "SET":
-            self._data[self._key(a[0])] = self._s(a[1])
+            key = self._key(a[0])
+            if len(a) == 3 and str(a[2]).upper() == "NX":
+                # SET key value NX: write only if the key does not exist
+                # (atomic; single Redis command). This is the claim
+                # protocol's write-once decision, run through the
+                # connector emulator in the path-wire tests. Upstash REST
+                # answers "OK" when set, null when the key exists.
+                if key in self._data:
+                    return None
+                self._data[key] = self._s(a[1])
+                return "OK"
+            self._data[key] = self._s(a[1])
             return "OK"
         if op == "INCR":
             key = self._key(a[0])
@@ -345,6 +357,12 @@ def _hgetall_to_hkeys(result):
     if isinstance(result, dict):
         return list(result.keys())
     if isinstance(result, list):
+        if len(result) % 2 != 0:
+            # A flat HGETALL payload is [field, value, ...]: an odd-length
+            # list is not a valid HGETALL answer and must not be silently
+            # truncated into one.
+            raise SoulUnavailable(
+                f"odd-length HGETALL payload emulating HKEYS: {result!r}")
         return result[0::2]
     raise SoulUnavailable("unexpected HGETALL payload emulating HKEYS")
 
@@ -371,8 +389,20 @@ class UpstashRedis:
       values and free text never go in the URL. There is no batch
       endpoint: :meth:`pipeline` always sends one by one (the decided
       :attr:`pipeline_mode` is ``"off"``), and the connector's command
-      allow-list is narrower -- HKEYS is rejected, so it is emulated via
-      ``hgetall`` (see :data:`_PATH_TRANSLATIONS`).
+      allow-list is narrower: **HKEYS is rejected**, so it is emulated via
+      ``hgetall`` (see :data:`_PATH_TRANSLATIONS`), and **HSETNX is
+      rejected** too, so it is emulated with an atomic *claim key*
+      protocol (see :meth:`_path_hsetnx`): ``SET {hash}:claim:{field} v
+      NX`` -- a command the connector supports atomically -- becomes the
+      write-once decision, and a lost claim repairs the winner's field
+      with the winner's own value. :meth:`_path_hdel` deletes the claim
+      keys after the ``hdel`` itself, so a pruned field can be written
+      again like on real Redis.
+
+      Invalid input on this wire -- a non-list command, an empty/blank
+      command name, an empty path-segment argument, or an empty LAST
+      argument (a 0-byte body is indistinguishable from no body) --
+      raises :class:`SoulUnavailable` before any request is sent.
     * ``"auto"`` -- deterministic, no network probe: ``"path"`` if the
       base URL's path contains ``/v1/gateway/`` (the Sprites gateway),
       else ``"json"``. The decided wire is exposed read-only as
@@ -509,18 +539,143 @@ class UpstashRedis:
         raises and the remaining commands are never sent."""
         return [self.execute(cmd) for cmd in body]
 
+    # -- path wire: command dispatch + the HSETNX/HDEL claim protocol --------
+
+    @staticmethod
+    def _claim_key(h, f):
+        """The write-once claim key emulating HSETNX on the path wire:
+        ``{hash}:claim:{field}`` (e.g. ``soul:gus:events:claim:4``).
+
+        A plain STRING key outside the events hash -- it never shows up
+        in the hash's HGETALL/HKEYS results. Its value is the exact field
+        value the claim winner intended to write, so a crashed winner's
+        write can be repaired by copying the claim (the winner's
+        immutable value, never a later loser's)."""
+        return f"{h}:claim:{f}"
+
+    @staticmethod
+    def _valid_path_cmd(cmd):
+        """Coerce ``cmd`` to a list and reject invalid input with
+        SoulUnavailable (never ValueError/TypeError): a non-iterable
+        command, an empty command, a non-string or blank command name."""
+        try:
+            cmd = list(cmd)
+        except TypeError:
+            raise SoulUnavailable(
+                "command must be an iterable of arguments") from None
+        if not cmd or not isinstance(cmd[0], str) or not cmd[0].strip():
+            raise SoulUnavailable("invalid command")
+        return cmd
+
     def _execute_path(self, cmd):
-        """One command over the Fly connector's path wire:
-        ``POST {base}/{cmd.lower()}/{seg}/{seg}...``.
+        """One command over the Fly connector's path wire. HSETNX and
+        HDEL are spoken through the claim protocol (the connector
+        rejects ``hsetnx``); every other command goes straight out as
+        ``POST {base}/{cmd.lower()}/{seg}/{seg}...`` (see
+        :meth:`_path_send`)."""
+        cmd = self._valid_path_cmd(cmd)
+        op = cmd[0].upper()
+        if op == "HSETNX":
+            if len(cmd) != 4:
+                raise SoulUnavailable("HSETNX: wrong number of arguments")
+            return self._path_hsetnx(*(str(a) for a in cmd[1:]))
+        if op == "HDEL":
+            if len(cmd) < 3:  # the hash plus at least one field
+                raise SoulUnavailable("HDEL: wrong number of arguments")
+            return self._path_hdel(str(cmd[1]), [str(a) for a in cmd[2:]])
+        return self._path_send(cmd)
+
+    def _path_hsetnx(self, h, f, v):
+        """Emulate ``HSETNX h f v`` on the path wire with an atomic claim
+        key (the Fly Sprites Upstash connector rejects ``hsetnx``).
+
+        The write-once decision is ``SET {claim} v NX`` -- a command the
+        connector supports atomically; the claim value is the exact field
+        value:
+
+        * claim won (``SET ... NX`` -> ``"OK"``): ``HSET h f v``, return
+          1. A failure on that HSET raises :class:`SoulUnavailable` with
+          the claim already durable and the field *maybe* visible --
+          exactly like a torn real HSETNX. The next HSETNX attempt
+          (spritesoul's retry/reconcile paths re-issue it) loses the
+          claim and takes the repair lane below.
+        * claim lost (``SET ... NX`` -> null): a winner exists. ``GET
+          {claim}`` reads its value, ``HGET h f`` checks the field: if
+          the winner crashed between its claim and its HSET the field is
+          missing, and the repair ``HSET h f {claimed}`` finishes ITS
+          write -- the WINNER's immutable value, never ours -- so
+          concurrent repairs write identical bytes. Return 0. That is
+          real HSETNX's observable semantics: the crashed winner retrying
+          its own value gets 0 and finds its event byte-identical
+          (spritesoul's id comparison holds); a different writer gets 0,
+          reads the winner's event, and reports a fork.
+        * the claim vanishing between SET NX and GET cannot be looped
+          on: the whole protocol is retried ONCE (after a vanish a fresh
+          claim may legitimately win -- the field was nobody's), then
+          SoulUnavailable.
+
+        A field value different from its claim (only possible through
+        writes outside this protocol) is never touched: lost claim ->
+        0, write-once preserved.
+        """
+        claim = self._claim_key(h, f)
+        for attempt in (0, 1):
+            won = self._path_send(["SET", claim, v, "NX"])
+            if won == "OK":
+                # We own the field. Make it visible; may raise (see
+                # above) -- the claim stays behind as the repair anchor.
+                self._path_send(["HSET", h, f, v])
+                return 1
+            if won is not None:
+                raise SoulUnavailable(
+                    f"unexpected SET NX result emulating HSETNX: {won!r}")
+            claimed = self._path_send(["GET", claim])
+            if claimed is None:
+                if attempt == 0:
+                    continue  # bounded: exactly one retry of the protocol
+                raise SoulUnavailable(
+                    f"claim key {claim} vanished during HSETNX emulation")
+            if self._path_send(["HGET", h, f]) is None:
+                # The winner never finished its write: do it for it, with
+                # ITS value (concurrent repairs write identical bytes).
+                self._path_send(["HSET", h, f, claimed])
+            return 0
+
+    def _path_hdel(self, h, fields):
+        """Emulate ``HDEL h f...`` on the path wire, keeping real-Redis
+        semantics that a pruned field can be written again: the connector
+        supports ``hdel`` itself, and the per-field claim keys
+        (``{h}:claim:{f}``) are deleted right AFTER it, in one ``DEL``.
+
+        HDEL first, DEL after: a crash in between leaves claims behind --
+        the conservative side, because spritesoul never HSETNXes below
+        the store's held window, so a stale claim is only ever observed
+        on a field nothing legitimately re-writes (and a lost claim
+        there merely repairs the old winner's value back in). A failure
+        on the DEL raises :class:`SoulUnavailable` -- the HDEL already
+        applied, so a retried HDEL is a no-op returning 0, and the DEL
+        runs again. Returns the HDEL result.
+        """
+        result = self._path_send(["HDEL", h, *fields])
+        self._path_send(
+            ["DEL", *(self._claim_key(h, f) for f in fields)])
+        return result
+
+    def _path_send(self, cmd):
+        """One plain command over the connector's path wire (no protocol
+        emulation): ``POST {base}/{cmd.lower()}/{seg}/{seg}...``.
 
         Every argument except the last is a percent-encoded path segment
         (``quote(str(a), safe="")``); with 2+ arguments the LAST argument is
         the raw request body instead of a segment, so keys stay in the path
         (what the connector routes on) while big values stay out of the URL.
         With 0 or 1 arguments everything is in the path and no body is sent.
+        Rejected before any request is sent: an empty path-segment
+        argument, an empty LAST argument (its 0-byte body would be
+        indistinguishable from no body), and a URL httpx refuses to build
+        (:class:`httpx.InvalidURL`).
         """
-        if not cmd or not isinstance(cmd[0], str):
-            raise SoulUnavailable("invalid command")
+        cmd = self._valid_path_cmd(cmd)
         op = cmd[0].upper()
         args = [str(a) for a in cmd[1:]]
         adapt = None
@@ -531,10 +686,13 @@ class UpstashRedis:
         segments = []
         for a in in_path:
             if a == "":
-                raise ValueError(
-                    "empty-string argument cannot become a path segment"
-                )
+                raise SoulUnavailable(
+                    "empty-string argument cannot become a path segment")
             segments.append(quote(a, safe=""))
+        if len(args) >= 2 and args[-1] == "":
+            raise SoulUnavailable(
+                "empty-string last argument would be a 0-byte body, "
+                "indistinguishable from no body")
         url = self.base_url + "/" + op.lower()
         for seg in segments:
             url += "/" + seg
@@ -545,7 +703,7 @@ class UpstashRedis:
             headers = {"Content-Type": self._BODY_CONTENT_TYPE}
         try:
             r = self._client.post(url, content=content, headers=headers)
-        except httpx.HTTPError as e:
+        except (httpx.InvalidURL, httpx.HTTPError) as e:
             raise SoulUnavailable(f"request to {url} failed: {e}") from e
         result = self._result(self._parse_response(r, url))
         return adapt(result) if adapt is not None else result
