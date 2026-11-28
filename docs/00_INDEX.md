@@ -1,0 +1,62 @@
+# 00 : Index and big picture
+
+## The whole thing on one screen
+
+```
+                         THE INTERNET
+                              │
+              https://<gus>.sprites.app  (public URL, port 8080)
+                              │
+┌─────────────────────────────┼──────────────────────────────────┐
+│  SPRITE  "uncle-gus"        │            = Gus's BODY          │
+│                             ▼                                  │
+│   ┌──────────────────────────────────────────────┐             │
+│   │  FastAPI service  (gus.main)                  │             │
+│   │                                               │             │
+│   │   body.py ──► vitals ──► mood                 │             │
+│   │      │                     │                  │             │
+│   │      ▼                     ▼                  │             │
+│   │   brain.py ◄── chat ── /api/chat ◄── 3D room  │             │
+│   │      │                                        │             │
+│   │      ▼                                        │             │
+│   │   tools.py ──► spritesoul.once(...) ──┐       │             │
+│   │                                       │       │             │
+│   │   local journal  /home/sprite/.gus/   │       │             │
+│   │   (rolls back with checkpoints)       │       │             │
+│   └───────────────────────────────────────┼───────┘             │
+│                                           │                     │
+└───────────────────────────────────────────┼─────────────────────┘
+                                            │ Sprites gateway
+                                            │ (keys injected here,
+                                            │  never on the Sprite)
+            ┌───────────────┬───────────────┼───────────────┬──────────────┐
+            ▼               ▼               ▼               ▼              ▼
+      Ollama Cloud    Upstash Redis     Pushover         Resend          Exa
+       (the brain)     (the SOUL)     (phone buzz)    (invites)     (stretch:
+                     never rolls back                               Grandma)
+```
+
+## The key insight, drawn
+
+```
+ time ─────────────────────────────────────────────────────────►
+
+ DISK (body)    e1 ── e2 ── e3 ── [checkpoint] ── e4 ── e5 ──┐
+                                        ▲                     │ restore
+                                        └─────────────────────┘
+                after restore:  e1 ── e2 ── e3          (e4, e5 gone)
+
+ REDIS (soul)   e1 ── e2 ── e3 ── e4 ── e5     (never rewinds)
+
+ reconcile:     soul has e4, e5 that disk does not
+                => "I was rolled back. I lost: e4, e5."
+                => if e5 was "sent invites": do NOT send again
+```
+
+## Reading order for a brand new agent
+
+1. `../AGENTS.md`
+2. `01_PRODUCT.md` (5 minutes, so you know what matters)
+3. `02_ARCHITECTURE.md`
+4. The component doc for your task
+5. `12_ROADMAP.md` to pick the next unchecked item
