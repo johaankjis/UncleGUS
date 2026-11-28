@@ -159,13 +159,11 @@ export function startApp() {
       prevDecision.mode === 'idle_stopped' ||
       prevDecision.mode === 'idle_slow';
 
-    if (drowsyPaused) {
-      drowsyPaused = false;
-    }
-
     const now = Date.now();
     const throttled = !triggerImmediatePoll && now - lastWakePollAt < WAKE_POLL_THROTTLE_MS;
     if ((triggerImmediatePoll || wasPausedForWake) && !throttled) {
+      // Only un-pause when we actually poll; a throttled input leaves the DROWSY pause intact.
+      drowsyPaused = false;
       lastWakePollAt = now;
       clearScheduledPoll();
       pollStateOnce();
@@ -243,6 +241,7 @@ export function startApp() {
     } catch (err) {
       // Withdraw the optimistic bubble; the text goes back in the box for a retry.
       if (pendingUserEl && pendingUserEl.remove) pendingUserEl.remove();
+      if (refs.chatMessages.children.length === 0) renderChatHistory(refs, []);
       refs.chatInput.value = validation.trimmed;
       updateCharCounter(refs, validation.trimmed);
       if (err && err.status === 422) {

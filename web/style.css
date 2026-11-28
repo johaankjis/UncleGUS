@@ -627,6 +627,9 @@ body[data-connection="getting_up"] .dining-room-layout {
   opacity: 1;
   animation: riseSteam 1.4s ease-out infinite;
 }
+.avatar-stage[data-mood="HEATED"] .steam-right {
+  animation-delay: 0.6s;
+}
 .avatar-stage[data-mood="HEATED"] .gus-head-group {
   animation: heatedShake 0.45s ease-in-out infinite;
   transform-origin: 130px 110px;
