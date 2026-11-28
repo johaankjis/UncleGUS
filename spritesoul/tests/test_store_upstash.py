@@ -1,5 +1,10 @@
 """UpstashRedis: request/response format and error mapping, all offline via
-httpx.MockTransport (no network, no sleeps)."""
+httpx.MockTransport (no network, no sleeps).
+
+These tests pin the CLASSIC JSON wire (``wire="json"``): BASE is a
+gateway-shaped URL, which the ``wire="auto"`` default resolves to the
+connector's path wire -- that wire has its own test file,
+test_store_upstash_path.py."""
 
 import json
 
@@ -16,7 +21,7 @@ def make_store(handler, pipeline="on"):
     wire format and error mapping; the auto/gateway probe behavior has its
     own tests below."""
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    return UpstashRedis(BASE, client=client, pipeline=pipeline)
+    return UpstashRedis(BASE, client=client, pipeline=pipeline, wire="json")
 
 
 def capture_handler(seen, response):
@@ -68,7 +73,7 @@ def test_base_url_trailing_slash_not_doubled():
     seen = {}
     client = httpx.Client(transport=httpx.MockTransport(
         capture_handler(seen, httpx.Response(200, json={"result": "OK"}))))
-    store = UpstashRedis(BASE + "/", client=client)
+    store = UpstashRedis(BASE + "/", client=client, wire="json")
     store.execute(["GET", "x"])
     assert seen["url"] == BASE + "/"
 
@@ -155,7 +160,7 @@ def test_upstash_store_works_with_soul(tmp_path):
     from helpers import SteadyClock
     from spritesoul import Soul
     store = UpstashRedis(BASE, client=httpx.Client(
-        transport=httpx.MockTransport(handler)))
+        transport=httpx.MockTransport(handler)), wire="json")
     soul = Soul(name="gus", local_dir=tmp_path / "home", store=store,
                 clock=SteadyClock())
     r = soul.reconcile()
@@ -174,9 +179,10 @@ PROBE = [["GET", "spritesoul:pipeline-probe"]]
 
 
 def make_auto_store(handler):
-    """UpstashRedis in default "auto" mode over a MockTransport."""
+    """UpstashRedis in default pipeline "auto" mode (json wire) over a
+    MockTransport."""
     return UpstashRedis(BASE, client=httpx.Client(
-        transport=httpx.MockTransport(handler)))
+        transport=httpx.MockTransport(handler)), wire="json")
 
 
 def test_invalid_pipeline_mode_rejected():
@@ -187,8 +193,8 @@ def test_invalid_pipeline_mode_rejected():
 def test_pipeline_mode_property_before_and_after_decision():
     assert make_auto_store(lambda r: httpx.Response(200, json=[])).pipeline_mode \
         is None  # auto: undecided until the first pipeline call
-    assert UpstashRedis(BASE, pipeline="on").pipeline_mode == "on"
-    assert UpstashRedis(BASE, pipeline="off").pipeline_mode == "off"
+    assert UpstashRedis(BASE, pipeline="on", wire="json").pipeline_mode == "on"
+    assert UpstashRedis(BASE, pipeline="off", wire="json").pipeline_mode == "off"
 
 
 def test_pipeline_on_mode_never_probes():
@@ -199,7 +205,7 @@ def test_pipeline_on_mode_never_probes():
         return httpx.Response(200, json=[{"result": 1}])
 
     store = UpstashRedis(BASE, pipeline="on", client=httpx.Client(
-        transport=httpx.MockTransport(handler)))
+        transport=httpx.MockTransport(handler)), wire="json")
     assert store.pipeline([["GET", "x"]]) == [1]
     assert urls == [BASE + "/pipeline"]  # exactly one request: no probe
 
@@ -213,7 +219,7 @@ def test_pipeline_off_mode_sends_each_command_individually():
         return httpx.Response(200, json={"result": "OK"})
 
     store = UpstashRedis(BASE, pipeline="off", client=httpx.Client(
-        transport=httpx.MockTransport(handler)))
+        transport=httpx.MockTransport(handler)), wire="json")
     assert store.pipeline_mode == "off"
     out = store.pipeline([["SET", "a", "1"], ["GET", "a"], ["HLEN", "h"]])
     assert out == ["OK", "OK", "OK"]
@@ -235,7 +241,7 @@ def test_pipeline_off_mode_first_error_stops_the_batch():
         return httpx.Response(200, json={"result": 1})
 
     store = UpstashRedis(BASE, pipeline="off", client=httpx.Client(
-        transport=httpx.MockTransport(handler)))
+        transport=httpx.MockTransport(handler)), wire="json")
     with pytest.raises(SoulUnavailable):
         store.pipeline([["SET", "a", "1"], ["GET", "a"], ["SET", "b", "2"]])
     assert bodies == [["SET", "a", "1"], ["GET", "a"]]  # third never sent
@@ -403,7 +409,8 @@ def test_soul_over_gateway_without_pipeline_matches_fakeredis(tmp_path):
     requests_log = []
     store = UpstashRedis(BASE, client=httpx.Client(
         transport=httpx.MockTransport(_tiny_emulator(fake_via_gateway,
-                                                     requests_log))))
+                                                     requests_log))),
+                         wire="json")
     via = run(tmp_path / "via-gateway", store)
     assert store.pipeline_mode == "off"  # the 404 probe decided single mode
 

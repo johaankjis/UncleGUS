@@ -74,6 +74,7 @@ class Config:
     redis_gateway: str | None = None
     redis_timeout_s: float = 5.0
     redis_pipeline: str = "auto"  # auto | on | off (Upstash /pipeline via the gateway)
+    redis_wire: str = "auto"  # auto | json | path (Upstash REST wire via the gateway)
     soul_store_file: Path | None = None
     heartbeat_s: float = 10.0
     shook_s: float = 300.0
@@ -128,6 +129,7 @@ class Config:
             redis_gateway=os.environ.get("REDIS_GATEWAY", "").strip() or None,
             redis_timeout_s=_positive(_env_float("REDIS_TIMEOUT", 5.0), 5.0),
             redis_pipeline=_choice("REDIS_PIPELINE", ("auto", "on", "off"), "auto"),
+            redis_wire=_choice("REDIS_WIRE", ("auto", "json", "path"), "auto"),
             soul_store_file=(Path(os.environ["SOUL_STORE_FILE"]).expanduser()
                              if os.environ.get("SOUL_STORE_FILE", "").strip() else None),
             heartbeat_s=_positive(_env_float("GUS_HEARTBEAT_S", 10.0), 10.0),

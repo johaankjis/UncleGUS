@@ -12,16 +12,58 @@ Redis via a Sprites gateway URL, or any Redis-like backend). On boot,
 Gus is the demo; this library is the product. Stdlib + `httpx` only, nothing
 Gus-specific.
 
-## Gateway note: `/pipeline` may not be proxied
+## Two REST wires: `wire="json"` (Upstash) and `wire="path"` (Sprites connector)
 
-The Fly Sprites Upstash connector proxies **individual** commands
-(`POST {base_url}/`); `/pipeline` may or may not be available through a given
-gateway. `UpstashRedis` therefore takes a `pipeline=` mode:
+`UpstashRedis` speaks two different Upstash REST surfaces, selected with
+`wire=`:
 
 ```python
-store = UpstashRedis(base_url)                    # pipeline="auto" (default)
-store = UpstashRedis(base_url, pipeline="on")     # always POST /pipeline
-store = UpstashRedis(base_url, pipeline="off")    # one command per request
+store = UpstashRedis(base_url)                  # wire="auto" (default)
+store = UpstashRedis(base_url, wire="json")     # classic Upstash REST
+store = UpstashRedis(base_url, wire="path")     # the Fly connector's wire
+```
+
+**`"json"` — the classic Upstash wire.** `POST {base_url}/` with body
+`["CMD", ...]` and `POST {base_url}/pipeline` with `[[...], ...]`. What
+direct `*.upstash.io` URLs speak.
+
+**`"path"` — the wire the Fly Sprites Upstash connector actually accepts.**
+Verified on the real connector: it *rejects* both JSON endpoints with
+HTTP 403 `{"error": "endpoint is not supported by the Upstash Redis connector"}`
+and only accepts per-command paths:
+
+* `POST {base_url}/{command}/{arg}/{arg}...` — the command segment must be
+  **lowercase** (`/GET/<key>` → 403);
+* every argument except the last is a percent-encoded path segment;
+* with 2+ arguments the **last** argument is the raw request body
+  (`Content-Type: text/plain; charset=utf-8`) — keys stay in the path the
+  connector routes on, large values stay out of the URL;
+* no `/pipeline` and no root `/` — batches are always sent one by one, so
+  `store.pipeline_mode` reports `"off"`;
+* the command allow-list is narrower (individual key/value, hash, list, set
+  and sorted-set commands; no pipelines, scripts, transactions or admin).
+  **HKEYS is rejected**, so the path wire transparently emulates it with
+  `hgetall` and extracts the field names client-side.
+
+**`"auto"`** (default) decides deterministically, with no network probe:
+`"path"` if the base URL's path contains `/v1/gateway/` (a Sprites gateway
+URL), else `"json"`. An explicit `wire=` always wins. The decided wire is
+exposed read-only as `store.wire_mode`.
+
+On either wire a non-200 response surfaces the server's `{"error": ...}`
+text in the `SoulUnavailable` message.
+
+## Gateway note: `/pipeline` may not be proxied (json wire)
+
+On the json wire, the Fly Sprites Upstash connector proxies **individual**
+commands; `/pipeline` may or may not be available through a given gateway.
+`UpstashRedis` therefore also takes a `pipeline=` mode (ignored on the path
+wire, which has no batch endpoint):
+
+```python
+store = UpstashRedis(base_url, wire="json")        # pipeline="auto" (default)
+store = UpstashRedis(base_url, wire="json", pipeline="on")   # always POST /pipeline
+store = UpstashRedis(base_url, wire="json", pipeline="off")  # one command per request
 ```
 
 * `"on"` / `"off"` are explicit.

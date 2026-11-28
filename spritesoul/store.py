@@ -6,7 +6,7 @@ Both implement the same two-call interface consumed by ``Soul``::
     pipeline(cmds: list[list]) -> list[Any]
 
 with Redis command semantics for at least: GET SET INCR DEL HSET HSETNX HGET
-HMGET HKEYS HLEN HDEL LPUSH RPUSH LRANGE LTRIM SADD SISMEMBER.
+HGETALL HMGET HKEYS HLEN HDEL LPUSH RPUSH LRANGE LTRIM SADD SISMEMBER.
 
 Every failure mode -- network error, timeout, HTTP non-200, ``{"error": ...}``
 -- raises :class:`SoulUnavailable`. Nothing here ever returns a half-success.
@@ -18,6 +18,7 @@ import json
 import os
 import threading
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -173,6 +174,18 @@ class FakeRedis:
         if op == "HKEYS":
             h = self._as_hash(self._key(a[0]))
             return [] if h is None else list(h.keys())
+        if op == "HGETALL":
+            # Upstash REST shape: a flat [f1, v1, f2, v2, ...] list,
+            # empty for a missing key (what the path wire's HKEYS
+            # emulation consumes).
+            h = self._as_hash(self._key(a[0]))
+            if h is None:
+                return []
+            flat = []
+            for f, v in h.items():
+                flat.append(f)
+                flat.append(v)
+            return flat
         if op == "HLEN":
             h = self._as_hash(self._key(a[0]))
             return 0 if h is None else len(h)
@@ -324,19 +337,55 @@ class FakeRedis:
         self._data = keys
 
 
+def _hgetall_to_hkeys(result):
+    """Field names from an HGETALL result: Upstash REST returns a flat
+    ``[f1, v1, f2, v2, ...]`` list; a dict-shaped response is tolerated too."""
+    if result is None:
+        return []
+    if isinstance(result, dict):
+        return list(result.keys())
+    if isinstance(result, list):
+        return result[0::2]
+    raise SoulUnavailable("unexpected HGETALL payload emulating HKEYS")
+
+
 class UpstashRedis:
     """Upstash Redis REST client, meant to be pointed at a Sprites gateway URL.
 
-    Wire format (no Authorization header -- the gateway identifies the
-    calling Sprite and injects the real credentials):
+    No Authorization header is ever sent -- the gateway identifies the
+    calling Sprite and injects the real credentials. Two REST wires exist,
+    selected by ``wire=`` (``"auto"`` by default):
 
-    * ``POST {base_url}/`` body ``["CMD", ...]``      -> ``{"result": ...}``
-    * ``POST {base_url}/pipeline`` body ``[[...], ...]``
-      -> ``[{"result": ...}, ...]``
+    * ``"json"`` -- Upstash's classic JSON wire, spoken by Upstash itself:
+      ``POST {base_url}/`` body ``["CMD", ...]`` -> ``{"result": ...}`` and
+      ``POST {base_url}/pipeline`` body ``[[...], ...]`` ->
+      ``[{"result": ...}, ...]``.
+    * ``"path"`` -- the per-command path wire the **Fly Sprites Upstash
+      connector** speaks. It rejects both JSON endpoints (HTTP 403
+      ``endpoint is not supported by the Upstash Redis connector``) and
+      only accepts ``POST {base_url}/{command}/{arg}/{arg}...`` with the
+      command in lowercase, every argument except the last percent-encoded
+      as a path segment, and (with 2+ arguments) the LAST argument sent
+      as the raw request body (``Content-Type: text/plain; charset=utf-8``).
+      Keys always stay in the path the connector routes on; big JSON
+      values and free text never go in the URL. There is no batch
+      endpoint: :meth:`pipeline` always sends one by one (the decided
+      :attr:`pipeline_mode` is ``"off"``), and the connector's command
+      allow-list is narrower -- HKEYS is rejected, so it is emulated via
+      ``hgetall`` (see :data:`_PATH_TRANSLATIONS`).
+    * ``"auto"`` -- deterministic, no network probe: ``"path"`` if the
+      base URL's path contains ``/v1/gateway/`` (the Sprites gateway),
+      else ``"json"``. The decided wire is exposed read-only as
+      :attr:`wire_mode`; an explicit ``wire=`` always wins.
 
-    **Gateway note:** the Fly Sprites Upstash connector proxies *individual*
-    commands; ``/pipeline`` may or may not be proxied by a given gateway. The
-    ``pipeline=`` parameter decides how :meth:`pipeline` sends its batch:
+    On either wire a non-200 response includes the server's
+    ``{"error": ...}`` text (when the body is JSON with an error field)
+    in the :class:`SoulUnavailable` message.
+
+    **Gateway note (json wire):** the Fly Sprites Upstash connector proxies
+    *individual* commands; ``/pipeline`` may or may not be proxied by a given
+    gateway. The ``pipeline=`` parameter decides how :meth:`pipeline` sends
+    its batch (json wire only; the path wire has no batch endpoint):
 
     * ``"on"`` -- always ``POST {base_url}/pipeline`` (the classic wire).
     * ``"off"`` -- send each command one by one via :meth:`execute`
@@ -367,25 +416,45 @@ class UpstashRedis:
     """
 
     PIPELINE_MODES = ("auto", "on", "off")
+    WIRE_MODES = ("auto", "json", "path")
     # Statuses that mean "the gateway does not proxy /pipeline" (not
     # "unreachable"): the connector page promises individual commands only.
     _PIPELINE_REJECTED = (400, 403, 404, 405)
     # GET: the most basic key/value read, explicitly within what Fly's Upstash
     # connector supports (key/value, hash, list, set commands).
     _PROBE_CMD = ("GET", "spritesoul:pipeline-probe")
+    # Commands the Fly connector rejects on the path wire, emulated with an
+    # allowed command plus a client-side result adapter: HKEYS -> HGETALL.
+    _PATH_TRANSLATIONS = {"HKEYS": ("HGETALL", _hgetall_to_hkeys)}
+    _BODY_CONTENT_TYPE = "text/plain; charset=utf-8"
 
-    def __init__(self, base_url, timeout=5.0, client=None, pipeline="auto"):
+    def __init__(self, base_url, timeout=5.0, client=None, pipeline="auto",
+                 wire="auto"):
         if pipeline not in self.PIPELINE_MODES:
             raise ValueError(
                 f"pipeline must be one of {self.PIPELINE_MODES}, not {pipeline!r}"
+            )
+        if wire not in self.WIRE_MODES:
+            raise ValueError(
+                f"wire must be one of {self.WIRE_MODES}, not {wire!r}"
             )
         self.base_url = str(base_url).rstrip("/")
         self._client = client if client is not None else httpx.Client(timeout=timeout)
         self._owns_client = client is None
         self._pipeline = pipeline
-        # The decided mode: the explicit config for "on"/"off", None until
-        # the probe decides for "auto".
-        self._pipeline_mode = None if pipeline == "auto" else pipeline
+        if wire == "auto":
+            # Deterministic, no network probe: Sprites gateway URLs carry
+            # /v1/gateway/ in their path; direct Upstash REST URLs do not.
+            wire = "path" if "/v1/gateway/" in urlparse(self.base_url).path \
+                else "json"
+        self._wire = wire
+        # The decided pipeline mode: the explicit config for "on"/"off",
+        # None until the probe decides for "auto" -- except on the path
+        # wire, which has no batch endpoint at all: always one by one.
+        if wire == "path":
+            self._pipeline_mode = "off"
+        else:
+            self._pipeline_mode = None if pipeline == "auto" else pipeline
         self._probe_lock = threading.Lock()  # probe at most once across threads
 
     # -- store interface ------------------------------------------------------
@@ -393,15 +462,29 @@ class UpstashRedis:
     @property
     def pipeline_mode(self):
         """The pipeline mode in effect: "on" | "off", or None while the
-        "auto" probe has not decided yet (diagnostics)."""
+        "auto" probe has not decided yet (diagnostics). Always "off" on the
+        path wire."""
         return self._pipeline_mode
 
+    @property
+    def wire_mode(self):
+        """The wire in effect: "json" | "path" ("auto" is resolved at
+        construction; explicit values pass through)."""
+        return self._wire
+
     def execute(self, cmd):
+        if self._wire == "path":
+            return self._execute_path(cmd)
         payload = self._post("/", list(cmd))
         return self._result(payload)
 
     def pipeline(self, cmds):
         body = [list(c) for c in cmds]
+        if self._wire == "path":
+            # No batch endpoint on the path wire: always one by one, same
+            # semantics as pipeline="off" (first error raises, the rest
+            # are never sent). Never probes, never touches /pipeline.
+            return self._pipeline_singles(body)
         if self._pipeline == "auto" and self._pipeline_mode is None:
             with self._probe_lock:
                 if self._pipeline_mode is None:  # another thread may have decided
@@ -425,6 +508,47 @@ class UpstashRedis:
         to /pipeline (Upstash pipelines are not atomic): the first error
         raises and the remaining commands are never sent."""
         return [self.execute(cmd) for cmd in body]
+
+    def _execute_path(self, cmd):
+        """One command over the Fly connector's path wire:
+        ``POST {base}/{cmd.lower()}/{seg}/{seg}...``.
+
+        Every argument except the last is a percent-encoded path segment
+        (``quote(str(a), safe="")``); with 2+ arguments the LAST argument is
+        the raw request body instead of a segment, so keys stay in the path
+        (what the connector routes on) while big values stay out of the URL.
+        With 0 or 1 arguments everything is in the path and no body is sent.
+        """
+        if not cmd or not isinstance(cmd[0], str):
+            raise SoulUnavailable("invalid command")
+        op = cmd[0].upper()
+        args = [str(a) for a in cmd[1:]]
+        adapt = None
+        if op in self._PATH_TRANSLATIONS:
+            # The Fly connector rejects this command; speak an allowed one.
+            op, adapt = self._PATH_TRANSLATIONS[op]
+        in_path = args[:-1] if len(args) >= 2 else args
+        segments = []
+        for a in in_path:
+            if a == "":
+                raise ValueError(
+                    "empty-string argument cannot become a path segment"
+                )
+            segments.append(quote(a, safe=""))
+        url = self.base_url + "/" + op.lower()
+        for seg in segments:
+            url += "/" + seg
+        content = None
+        headers = None
+        if len(args) >= 2:
+            content = args[-1].encode("utf-8")
+            headers = {"Content-Type": self._BODY_CONTENT_TYPE}
+        try:
+            r = self._client.post(url, content=content, headers=headers)
+        except httpx.HTTPError as e:
+            raise SoulUnavailable(f"request to {url} failed: {e}") from e
+        result = self._result(self._parse_response(r, url))
+        return adapt(result) if adapt is not None else result
 
     def _probe_pipeline(self):
         """Decide pipeline support with ONE harmless read-only probe against
@@ -474,12 +598,30 @@ class UpstashRedis:
             r = self._client.post(url, json=body)
         except httpx.HTTPError as e:
             raise SoulUnavailable(f"request to {url} failed: {e}") from e
+        return self._parse_response(r, url)
+
+    def _parse_response(self, r, url):
+        """200 -> parsed JSON; anything else -> SoulUnavailable, including
+        the server's ``{"error": ...}`` text when the body has one."""
         if r.status_code != 200:
-            raise SoulUnavailable(f"{url} returned HTTP {r.status_code}")
+            raise SoulUnavailable(self._http_error_message(r, url))
         try:
             return r.json()
         except ValueError as e:
             raise SoulUnavailable(f"{url} returned invalid JSON") from e
+
+    @staticmethod
+    def _http_error_message(r, url):
+        # Short: URL + status + the server's own error text, never headers
+        # or anything credential-like.
+        msg = f"{url} returned HTTP {r.status_code}"
+        try:
+            body = r.json()
+        except ValueError:
+            return msg
+        if isinstance(body, dict) and isinstance(body.get("error"), str):
+            msg += f": {body['error'][:200]}"
+        return msg
 
     # -- lifecycle ---------------------------------------------------------------
 
