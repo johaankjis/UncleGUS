@@ -12,6 +12,16 @@ the ``rollback_detected`` event written locally first carries a deterministic
 ``restore_id``; a retry resumes from it, and the ``restores`` list is the
 authoritative dedupe (scanned before appending, so a torn
 ``RPUSH + SADD`` pipeline can never produce two records).
+
+Two rules keep a rollback from ever being *masked*:
+
+* ``record()`` mirrors to the store only after a successful
+  ``reconcile()``/``retry()`` has confirmed the two timelines are in sync.
+  While degraded or unreconciled it writes **locally only**, so events can
+  never silently collide with (and hide) the erased history in the store.
+* ``degraded`` stays ``True`` until a *successful* reconcile; reads and
+  write-behind helpers never clear it, so a caller that retries "while
+  degraded" keeps retrying until the timelines are actually reconciled.
 """
 
 from __future__ import annotations
@@ -109,6 +119,12 @@ class Soul:
         self.boot_id = str(boot_id) if boot_id else ("b_" + uuid.uuid4().hex[:8])
         self.degraded = False
         self.degraded_error = None
+        # True until the first successful reconcile(): the timelines have
+        # not been confirmed in sync, so record() must stay local-only.
+        # Set again by any failed reconcile, any failed record() store
+        # write, and any HSETNX collision; cleared ONLY by _finish() (the
+        # end of every successful reconcile).
+        self._needs_reconcile = True
         self._events = []  # valid local journal events, ascending
         self._seen_soul_seq = None
         self._seen_seq_val = None
@@ -140,9 +156,17 @@ class Soul:
         return self.reconcile()
 
     def record(self, kind, data=None) -> Event:
-        """Append an event: durable locally FIRST, then mirrored to the store.
-        Never raises on store errors (the event stays local; the next
-        reconcile/RESYNC pushes it up)."""
+        """Append an event: durable locally FIRST, then mirrored to the
+        store. Never raises on store errors (the event stays local; the next
+        reconcile/RESYNC pushes it up).
+
+        While degraded or not yet reconciled with the store, the event is
+        written **locally only**: mirroring an event from an unconfirmed
+        timeline could silently collide with the erased history the store
+        still holds (HSETNX no-ops) and mask a rollback. ``reconcile()`` at
+        startup is mandatory; ``retry()`` after an outage resyncs everything
+        recorded in the meantime.
+        """
         ev = Event(
             seq=self.seq + 1,
             id=uuid.uuid4().hex,
@@ -151,38 +175,52 @@ class Soul:
             kind=str(kind),
             data=copy.deepcopy(data) if data else {},
         )
+        self._append_local(ev)
+        if self.degraded or self._needs_reconcile:
+            return ev  # local only; the next successful reconcile pushes it
         try:
-            self._record_internal(ev)
-            self._revive()
+            if not self._mirror_event(ev):
+                # A different event lives at this seq in the store: the
+                # timelines forked. Never SET seq here (it would regress);
+                # let the next reconcile classify the fork.
+                self._needs_reconcile = True
         except SoulUnavailable as e:
             self._degrade(str(e))
+            self._needs_reconcile = True
         return ev
 
     def heartbeat(self) -> bool:
-        """Touch the store heartbeat. False (never raises) if unavailable."""
+        """Touch the store heartbeat. False (never raises) if unavailable.
+
+        A successful heartbeat does NOT clear ``degraded``: only a
+        successful reconcile()/retry() does (it must re-classify the boot
+        after an outage, and a heartbeat says nothing about the timelines).
+        """
         try:
             self._store([["SET", self._k("heartbeat"), _iso(self.clock())]])
-            self._revive()
             return True
         except SoulUnavailable as e:
             self._degrade(str(e))
             return False
 
     def add_lesson(self, text) -> bool:
-        """Remember a short lesson forever (store-side, survives rollback)."""
+        """Remember a short lesson forever (store-side, survives rollback).
+
+        Does not clear ``degraded`` (only reconcile()/retry() does)."""
         try:
             self._store([
                 ["LPUSH", self._k("lessons"), str(text)],
                 ["LTRIM", self._k("lessons"), "0", str(LESSON_CAP - 1)],
             ])
-            self._revive()
             return True
         except SoulUnavailable as e:
             self._degrade(str(e))
             return False
 
     def lessons(self, limit=10) -> list:
-        """Newest lessons first; [] if the store is unavailable."""
+        """Newest lessons first; [] if the store is unavailable.
+
+        A successful read never clears ``degraded``."""
         limit = 10 if limit is None else int(limit)
         if limit <= 0:
             return []
@@ -190,7 +228,6 @@ class Soul:
             vals = self._store([
                 ["LRANGE", self._k("lessons"), "0", str(limit - 1)]
             ])[0] or []
-            self._revive()
             return [str(v) for v in vals]
         except SoulUnavailable as e:
             self._degrade(str(e))
@@ -198,7 +235,9 @@ class Soul:
 
     def recent(self, limit=20) -> list:
         """Recent events, oldest..newest, from the store; falls back to the
-        local journal when the store is unavailable or empty."""
+        local journal when the store is unavailable or empty.
+
+        A successful read never clears ``degraded``."""
         limit = 20 if limit is None else int(limit)
         try:
             keys = self._store([["HKEYS", self._k("events")]])[0] or []
@@ -212,20 +251,19 @@ class Soul:
                 ])[0] or []
                 out = [e for e in (parse_event(v) for v in vals) if e is not None]
                 out.sort(key=lambda e: e.seq)
-                self._revive()
                 return out
-            self._revive()
         except SoulUnavailable as e:
             self._degrade(str(e))
         return self._events[-limit:] if limit > 0 else []
 
     def restores(self) -> list:
-        """Rollback records, oldest first; [] if the store is unavailable."""
+        """Rollback records, oldest first; [] if the store is unavailable.
+
+        A successful read never clears ``degraded``."""
         try:
             vals = self._store([
                 ["LRANGE", self._k("restores"), "0", "-1"]
             ])[0] or []
-            self._revive()
         except SoulUnavailable as e:
             self._degrade(str(e))
             return []
@@ -253,7 +291,6 @@ class Soul:
             ["HKEYS", self._k("events")],
             ["GET", self._k("heartbeat")],
         ])
-        self._revive()
 
         seq_int = _safe_int(seq_val)
         self._seen_seq_val = seq_val
@@ -279,7 +316,26 @@ class Soul:
             rd = events[rd_index]
             R = rd.data.get("restore_id") or ""
             if R:
-                rd_stored = self._event_stored(rd.seq)
+                # Never resume the *detection steps* of a rollback that
+                # newer store history supersedes: once the store is past
+                # rd.seq, steps (b) rd-stored and (c) the restores record
+                # have completed (only a completed handling lets record()
+                # mirror above rd.seq), and re-doing them would re-insert
+                # a pruned rd, regress the seq key and re-announce old
+                # news -- masking the rollback that actually just
+                # happened. Deciding this by timestamps is unreliable:
+                # clocks can skew backwards. Fork copies (step d) are the
+                # exception: they land ABOVE rd.seq one at a time, so the
+                # store being ahead does not mean every original was
+                # copied.
+                superseded = N is not None and N > rd.seq
+                # A pruned rd (below the store's held window) counts as
+                # stored: it was HSETNX'd once and only event_cap pruning
+                # removed it.
+                rd_stored = (
+                    (min_held is not None and rd.seq < min_held)
+                    or self._event_stored(rd.seq)
+                )
                 reported = self._restore_reported(R)
                 need_copies = False
                 if rd.data.get("diverged") and (hash_max is None or L >= hash_max):
@@ -287,15 +343,10 @@ class Soul:
                     copied = {e.data.get("origin_id") for e in events[rd_index + 1:]}
                     if any(o.id not in copied for o in originals):
                         need_copies = True
-                # The finish step (boot + heartbeat + prune) never ran after
-                # rd was written if the store heartbeat still predates it and
-                # rd is still the last local event.
-                finish_missing = (
-                    L is not None
-                    and rd_index == len(events) - 1
-                    and (not heartbeat_ts or heartbeat_ts < rd.ts)
+                resume = need_copies or (
+                    not superseded and ((not rd_stored) or (not reported))
                 )
-                if (not rd_stored) or (not reported) or need_copies or finish_missing:
+                if resume:
                     return self._resume_rollback(
                         rd, rd_index, R, rd_stored, reported, L, N, hash_max,
                         min_held,
@@ -414,12 +465,14 @@ class Soul:
             rd_stored = resume["rd_stored"]
         detected_at = rd.ts
 
-        # (b) mirror the rollback_detected event to the store (write-once).
+        # (b) mirror the rollback_detected event to the store (write-once),
+        # then advance the seq key monotonically (rd.seq is above every seq
+        # the store has ever held, so this can only move it forward).
         if not rd_stored:
             self._store([
                 ["HSETNX", self._k("events"), str(rd.seq), dumps_event(rd)],
-                ["SET", self._k("seq"), str(rd.seq)],
             ])
+            self._set_seq(rd.seq)
 
         # (c) the restores record, exactly once: scan the list first (the
         # authoritative dedupe), then RPUSH + SADD together. A torn pipeline
@@ -444,18 +497,47 @@ class Soul:
         # Re-record forked local events under new seqs (above the store's
         # max) with origin_seq/origin_id, so nothing local is silently
         # dropped. Copies land local-first + store, exactly like record().
+        # A copy may already exist locally from a crashed attempt whose
+        # store write never landed: ensure it is actually IN the store
+        # (HSETNX + id compare) instead of assuming, or the first copy of
+        # a fork would be lost forever while later copies land above it.
         for orig in divergent:
-            if any(e.data.get("origin_id") == orig.id for e in self._events):
-                continue
-            copy = Event(
-                seq=self.seq + 1,
-                id=uuid.uuid4().hex,
-                ts=_iso(self.clock()),
-                boot_id=self.boot_id,
-                kind=orig.kind,
-                data={**orig.data, "origin_seq": orig.seq, "origin_id": orig.id},
+            copy = next(
+                (e for e in self._events
+                 if e.data.get("origin_id") == orig.id),
+                None,
             )
-            self._record_internal(copy)
+            if copy is None:
+                copy = Event(
+                    seq=self.seq + 1,
+                    id=uuid.uuid4().hex,
+                    ts=_iso(self.clock()),
+                    boot_id=self.boot_id,
+                    kind=orig.kind,
+                    data={**orig.data, "origin_seq": orig.seq,
+                          "origin_id": orig.id},
+                )
+                self._append_local(copy)
+            try:
+                stored_ok = self._mirror_event(copy)
+            except SoulUnavailable:
+                raise  # the caller (reconcile) turns this into DEGRADED
+            if not stored_ok:
+                # Ultra-rare: another event already took this copy's seq
+                # (its local write survived a crash on a timeline that was
+                # later forked again). Re-copy at a fresh seq so the
+                # original's content is never dropped.
+                copy2 = Event(
+                    seq=self.seq + 1,
+                    id=uuid.uuid4().hex,
+                    ts=_iso(self.clock()),
+                    boot_id=self.boot_id,
+                    kind=orig.kind,
+                    data={**orig.data, "origin_seq": orig.seq,
+                          "origin_id": orig.id},
+                )
+                self._append_local(copy2)
+                self._mirror_event(copy2)
 
         self._finish()
         return ReconcileResult(
@@ -564,18 +646,55 @@ class Soul:
         return max(0.0, float(self.clock()) - then)
 
     def _finish(self):
-        """End of every successful reconcile: push any local events the
+        """End of every successful reconcile: push every local event the
         store is missing (write-once), update boot + heartbeat, prune to
-        event_cap. Only this pruning ever deletes store events."""
+        event_cap. Only this pruning ever deletes store events.
+
+        Missing means a hole at any seq, not just above the store's max:
+        a crash can leave an event durable locally with its store write
+        lost (degraded recording, a torn copy re-record), and skipping
+        holes would lose it forever once later events land above it.
+
+        History *before* the latest rollback_detected event is only hole-
+        filled when that rollback was not a fork: forked originals are
+        preserved via their origin_id copies (pushing them at their old
+        seqs would resurrect a diverged timeline), and a pre-rd seq below
+        the store's held window was pruned -- never resurrect it. The
+        trailing prune removes anything pushed below the window again.
+        """
         keys = self._store([["HKEYS", self._k("events")]])[0] or []
         seqs = {s for s in (_safe_int(k) for k in keys) if s is not None}
         hash_max = max(seqs) if seqs else None
-        missing = [e for e in self._events
-                   if hash_max is None or e.seq > hash_max]
+        min_held = min(seqs) if seqs else None
+        latest_rd = None
+        for i in range(len(self._events) - 1, -1, -1):
+            if self._events[i].kind == RD_KIND:
+                latest_rd = i
+                break
+        fill_pre_rd = (
+            latest_rd is None
+            or not bool(self._events[latest_rd].data.get("diverged"))
+        )
+        missing = []
+        for i, e in enumerate(self._events):
+            if e.seq in seqs:
+                continue  # write-once: never try to touch an occupied seq
+            after_rd = latest_rd is None or i > latest_rd
+            if not after_rd:
+                # pre-rd history: forked timelines are preserved via their
+                # origin_id copies, and a seq below the store's held window
+                # was pruned -- never resurrect either.
+                if not fill_pre_rd:
+                    continue
+                if min_held is not None and e.seq < min_held:
+                    continue
+            missing.append(e)
         head = self._events[-1].seq if self._events else 0
         seq_int = _safe_int(self._seen_seq_val)
-        # self-heal a stale seq key (e.g. HSETNX applied but `SET seq` failed)
-        stale = seq_int is not None and seq_int < head
+        # self-heal a missing or stale seq key (e.g. HSETNX applied but
+        # `SET seq` failed): a missing key must also count as stale, or it
+        # would stay None forever. The value never moves backwards.
+        stale = head > 0 and (seq_int is None or seq_int < head)
         if missing or stale:
             cmds = [["HSETNX", self._k("events"), str(e.seq), dumps_event(e)]
                     for e in missing]
@@ -594,18 +713,41 @@ class Soul:
                 self._store([
                     ["HDEL", self._k("events"), *[str(s) for s in prune]]
                 ])
+        # The end of every successful reconcile: the timelines are in sync.
+        self._needs_reconcile = False
+        self._revive()
 
     # -- local writes / degraded state --------------------------------------------
 
-    def _record_internal(self, ev: Event) -> None:
-        """Local first (journal + fsync + atomic seq file), then the store
-        (HSETNX + SET seq). Raises SoulUnavailable from the store step;
-        the local write has already happened by then."""
-        self._append_local(ev)
-        self._store([
+    def _mirror_event(self, ev: Event) -> bool:
+        """Mirror one already-durable local event to the store (write-once).
+
+        Returns True when the event is in the store hash under its own seq
+        (freshly HSETNX'd, or an idempotent re-mirror of the same event),
+        False when a *different* event occupies the seq (a fork). The seq
+        key is only advanced after a successful HSETNX, and never backwards:
+        a collision must not regress it (the next reconcile classifies the
+        fork instead). Raises SoulUnavailable on a store failure, after
+        which the event may or may not be stored -- _finish re-checks.
+        """
+        created, cur = self._store([
             ["HSETNX", self._k("events"), str(ev.seq), dumps_event(ev)],
-            ["SET", self._k("seq"), str(ev.seq)],
+            ["GET", self._k("seq")],
         ])
+        if created == 1:
+            if cur is None or ev.seq > (_safe_int(cur) or 0):
+                self._store([["SET", self._k("seq"), str(ev.seq)]])
+            return True
+        stored = parse_event(self._store([
+            ["HGET", self._k("events"), str(ev.seq)]
+        ])[0])
+        return stored is not None and stored.id == ev.id
+
+    def _set_seq(self, value: int) -> None:
+        """Advance the store's seq key, monotonically: never backwards."""
+        cur = _safe_int(self._store([["GET", self._k("seq")]])[0])
+        if cur is None or value > cur:
+            self._store([["SET", self._k("seq"), str(value)]])
 
     def _append_local(self, ev: Event) -> None:
         append_journal(self.local_dir, ev)
@@ -627,7 +769,10 @@ class Soul:
         self.degraded_error = None
 
     def _degraded_result(self, error) -> ReconcileResult:
+        # A failed reconcile means the timelines are unconfirmed: record()
+        # must stay local-only until a successful reconcile/retry.
         self._degrade(error)
+        self._needs_reconcile = True
         return ReconcileResult(
             kind=KIND_DEGRADED,
             local_seq=self._events[-1].seq if self._events else None,

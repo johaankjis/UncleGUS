@@ -160,7 +160,7 @@ def test_rollback_crash_windows_at_every_command_index(tmp_path):
     """Invariant 4: break the store at every command index of rollback
     handling; after recovery there is exactly one restores record and a
     consistent state."""
-    for k in range(20):
+    for k in range(24):
         root = tmp_path / f"k{k}"
         root.mkdir()
         home, store, forked, clock = scenario_rollback(root)
@@ -202,7 +202,7 @@ def test_reincarnated_flow(tmp_path):
 
 
 def test_reincarnated_crash_windows(tmp_path):
-    for k in range(18):
+    for k in range(20):
         root = tmp_path / f"k{k}"
         root.mkdir()
         home, store, _, clock = scenario_rollback(root, wipe=True)
@@ -278,6 +278,105 @@ def test_deep_rollback_across_pruned_window(tmp_path):
     assert [e.seq for e in r.lost_events] == [8, 9, 10, 11, 12]  # still held
     assert s3.seq == 13
     assert len(s3.restores()) == 1
+
+
+def test_second_rollback_after_rd_pruned_by_event_cap(tmp_path):
+    """Finding 3a: rollback #1's rollback_detected event (seq 6) is pruned
+    by event_cap=5 after events 7..12 are recorded. Restoring a
+    checkpoint that ends at that marker (L=6, N=12) must detect rollback
+    #2 with exact lost events and one new restores record. The old code
+    treated the pruned marker as "not stored", re-inserted it at seq 6,
+    SET the seq key BACKWARDS (12 -> 6), reported nothing (the id was
+    already in restores), and pruned it again -- stuck forever."""
+    import shutil
+    cap = 5
+    home, clock = tmp_path / "home", SteadyClock()
+    soul = make_soul(home, clock=clock, event_cap=cap)
+    soul.reconcile()
+    for i in range(3):
+        soul.record("note", {"i": i})
+    cp_a = tmp_path / "cp-a"
+    shutil.copytree(home, cp_a)
+    soul.record("invite", {"to": "lisa"})     # seq 4
+    soul.record("invite", {"to": "bob"})      # seq 5
+    store = soul.store
+
+    shutil.rmtree(home)                        # rollback #1
+    shutil.copytree(cp_a, home)
+    s2 = make_soul(home, store, clock, event_cap=cap)
+    r1 = s2.reconcile()
+    assert r1.kind == "ROLLED_BACK" and r1.new_detection is True  # rd1 @ 6
+    assert [e.seq for e in r1.lost_events] == [4, 5]
+
+    cp_b = tmp_path / "cp-b"                  # checkpoint ending at rd1
+    shutil.copytree(home, cp_b)
+    for i in range(6):
+        s2.record("late", {"i": i})           # seqs 7..12
+    s3 = make_soul(home, store, clock, event_cap=cap)
+    assert s3.reconcile().kind == "COLD_WAKE"  # prunes: rd1 @ 6 is gone
+    assert store.execute(["HGET", "soul:gus:events", "6"]) is None
+    assert raw_get(store, "seq") == "12"
+
+    shutil.rmtree(home)                        # rollback #2, to cp_b
+    shutil.copytree(cp_b, home)
+    s4 = make_soul(home, store, clock, event_cap=cap)
+    r2 = s4.reconcile()
+    assert r2.kind == "ROLLED_BACK"            # detected, not resumed old news
+    assert r2.new_detection is True
+    assert [e.seq for e in r2.lost_events] == [8, 9, 10, 11, 12]  # still held
+    assert raw_get(store, "seq") == "13"        # never regressed to 6
+    recs = s4.restores()
+    assert len(recs) == 2                       # one per rollback
+    assert {rec["restore_id"] for rec in recs} == {r1.restore_id, r2.restore_id}
+    assert recs[0]["restore_id"] == r1.restore_id   # oldest first
+    # and the machine is not stuck: the next boot is a cold wake
+    assert make_soul(home, store, clock, event_cap=cap).reconcile().kind \
+        == "COLD_WAKE"
+    assert len(make_soul(home, store, clock, event_cap=cap).restores()) == 2
+
+
+def test_second_rollback_detected_despite_backward_clock_skew(tmp_path):
+    """Finding 3b: after rollback #1 the clock steps BACK one second, so
+    the post-handling heartbeat is written with an earlier timestamp than
+    rd1's. Restoring a checkpoint that ends at rd1 must still detect
+    rollback #2: the old code decided "the finish step is missing" by
+    comparing timestamps, re-resumed the fully-handled rollback #1
+    forever and swallowed the new one."""
+    import shutil
+    home, clock = tmp_path / "home", SteadyClock()
+    soul = make_soul(home, clock=clock)
+    soul.reconcile()
+    soul.record("a", {})
+    cp_a = tmp_path / "cp-a"
+    shutil.copytree(home, cp_a)
+    soul.record("b", {})
+    store = soul.store
+
+    shutil.rmtree(home)                        # rollback #1
+    shutil.copytree(cp_a, home)
+    s2 = make_soul(home, store, clock)
+    r1 = s2.reconcile()
+    assert r1.kind == "ROLLED_BACK" and r1.new_detection is True  # rd1 @ 3
+
+    clock.advance(-1.0)                        # the clock steps BACK
+    assert s2.reconcile().kind == "COLD_WAKE"  # heartbeat now predates rd1.ts
+    hb = raw_get(store, "heartbeat")
+    from spritesoul.events import read_journal
+    assert hb < read_journal(home)[-1].ts      # the skew is real
+
+    cp_b = tmp_path / "cp-b"                   # checkpoint ending at rd1
+    shutil.copytree(home, cp_b)
+    s2.record("c", {})                          # seq 4, healthy
+    shutil.rmtree(home)                         # rollback #2, to cp_b
+    shutil.copytree(cp_b, home)
+    s3 = make_soul(home, store, clock)
+    r2 = s3.reconcile()
+    assert r2.kind == "ROLLED_BACK"             # NOT a resume of rollback #1
+    assert r2.new_detection is True
+    assert [e.seq for e in r2.lost_events] == [4]
+    assert r2.restore_id != r1.restore_id
+    assert len(s3.restores()) == 2
+    assert make_soul(home, store, clock).reconcile().kind == "COLD_WAKE"
 
 
 def test_torn_rollback_detected_line_redetects_same_restore_id(tmp_path):

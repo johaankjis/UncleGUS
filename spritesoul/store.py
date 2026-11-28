@@ -190,7 +190,9 @@ class FakeRedis:
         if op == "LPUSH":
             key = self._key(a[0])
             l = self._as_list(key, create=True)
-            for v in reversed(a[1:]):
+            # Redis semantics: LPUSH k a b c prepends left-to-right,
+            # yielding [c, b, a].
+            for v in a[1:]:
                 l.insert(0, self._s(v))
             return len(l)
         if op == "RPUSH":

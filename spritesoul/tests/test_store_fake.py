@@ -73,6 +73,20 @@ def test_set_commands():
     assert s.execute(["SADD", "s", "a"]) == 0  # dedupe
 
 
+def test_lpush_multi_args_match_redis_order():
+    """Finding 8: LPUSH k a b c prepends left-to-right, so the list must
+    read [c, b, a] like real Redis; the old FakeRedis produced [a, b, c]."""
+    s = FakeRedis()
+    assert s.execute(["LPUSH", "l", "a", "b", "c"]) == 3
+    assert s.execute(["LRANGE", "l", "0", "-1"]) == ["c", "b", "a"]
+    s.execute(["LPUSH", "l", "x"])
+    assert s.execute(["LRANGE", "l", "0", "-1"]) == ["x", "c", "b", "a"]
+    # and a pipeline of single-arg LPUSHes still behaves as before
+    s2 = FakeRedis()
+    s2.pipeline([["LPUSH", "l", "a"], ["LPUSH", "l", "b"]])
+    assert s2.execute(["LRANGE", "l", "0", "-1"]) == ["b", "a"]
+
+
 def test_pipeline_returns_each_result():
     s = FakeRedis()
     out = s.pipeline([["SET", "a", "1"], ["INCR", "n"], ["GET", "a"]])
