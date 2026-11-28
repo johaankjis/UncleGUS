@@ -43,7 +43,8 @@ class Run:
     def sprite(self, *args, check=True, timeout=180) -> str:
         cmd = [self.a.sprite_bin, *args]
         self.note(f"$ {' '.join(cmd)}")
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
         out = (p.stdout + p.stderr).strip()
         if out:
             self.note(out[-3000:])
@@ -60,7 +61,9 @@ class Run:
             self._combined = False
 
     def on(self, *argv, check=True, timeout=180) -> str:
-        return self.sprite("exec", "-s", self.a.sprite, "--", *argv, check=check, timeout=timeout)
+        # --no-stdin: output-only commands stay reconnectable (sprite exec docs)
+        return self.sprite("exec", "-s", self.a.sprite, "--no-stdin", "--", *argv,
+                           check=check, timeout=timeout)
 
     def api(self, path: str, body: dict | None = None) -> dict:
         argv = ["curl", "-sS", "--fail", "--max-time", "60", f"http://127.0.0.1:8080{path}"]
@@ -105,13 +108,16 @@ class Run:
         for _ in range(tries):
             try:
                 s = self.api("/api/state")
-                last = f"awake_since={s['awake_since']} (previous {prev_awake})"
+                last = (f"awake_since={s['awake_since']} (previous {prev_awake}), "
+                        f"memory.boot={s.get('memory', {}).get('boot')}, degraded={s.get('degraded')}")
                 if s["awake_since"] > prev_awake:
                     return s
                 boot = self.inspect()["external"].get("boot")
-                last += f", boot={boot} (previous {prev_boot})"
+                last += f", soul boot id={boot} (previous {prev_boot})"
                 if prev_boot and boot and boot != prev_boot:
-                    return s
+                    # A new process wrote a fresh boot id, but `s` above may have come from
+                    # the OLD process (restore is async): read the state again, from the new one.
+                    return self.api("/api/state")
             except Exception as e:  # noqa: BLE001 - the VM is restarting
                 last = f"error: {str(e).splitlines()[0][:160]}"
             self.note(f"   waiting for a new Gus process after {what}: {last}")
@@ -213,10 +219,10 @@ class Run:
 
         # P7: external memory and lessons survive
         lessons = []
-        for _ in range(int(30 / self.a.poll_s) + 1):  # the lesson is written just after boot
-            st = self.api("/api/state")
-            lessons = st["lessons"]
-            if lessons:
+        deadline = time.monotonic() + 30.0  # the lesson is written just after boot
+        while time.monotonic() < deadline:
+            lessons = self.api("/api/state")["lessons"]
+            if len(lessons) > lessons_before:
                 break
             time.sleep(self.a.poll_s)
         ins3 = self.inspect()

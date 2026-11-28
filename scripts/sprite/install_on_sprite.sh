@@ -12,6 +12,9 @@ set -euo pipefail
 APP_DIR="${APP_DIR:-/home/sprite/uncle-gus}"
 GUS_HOME="${GUS_HOME:-/home/sprite/.gus}"
 TARBALL="${TARBALL:-/home/sprite/uncle-gus.tgz}"
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "$GUS_HOME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}"; do
+  case "$v" in *,*) echo "env value contains a comma (sprite-env --env is comma-separated): $v" >&2; exit 2 ;; esac
+done
 
 echo "== unpack $(tar -xzOf "$TARBALL" DEPLOYED_SHA 2>/dev/null || echo '?') into $APP_DIR"
 rm -rf "$APP_DIR.new" && mkdir -p "$APP_DIR.new"
@@ -42,9 +45,6 @@ mkdir -p "$GUS_HOME"
 ENV="MOCK_CONNECTORS=0,REDIS_GATEWAY=${REDIS_GATEWAY},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
 ENV="${ENV},SOUL_NAME=${SOUL_NAME},GUS_HOME=${GUS_HOME}"
 if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENV="${ENV},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
-for v in "$REDIS_GATEWAY" "$SOUL_NAME" "$GUS_HOME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}"; do
-  case "$v" in *,*) echo "env value contains a comma (sprite-env --env is comma-separated): $v" >&2; exit 2 ;; esac
-done
 sprite-env services delete gus >/dev/null 2>&1 || true
 sprite-env services create gus \
   --cmd "$APP_DIR/.venv/bin/python" \

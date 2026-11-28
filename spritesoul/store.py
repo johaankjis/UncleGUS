@@ -345,7 +345,7 @@ class UpstashRedis:
       Upstash pipelines are *not* atomic, and nothing in spritesoul relies
       on pipeline atomicity, so this is semantically equivalent.
     * ``"auto"`` (default) -- probe once, on the first :meth:`pipeline`
-      call, with a harmless read-only ``EXISTS`` pipeline against
+      call, with a harmless read-only ``GET`` pipeline against
       ``/pipeline``:
 
       * a valid one-element ``{"result": ...}`` response decides ``"on"``;

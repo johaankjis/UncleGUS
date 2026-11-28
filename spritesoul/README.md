@@ -26,7 +26,7 @@ store = UpstashRedis(base_url, pipeline="off")    # one command per request
 
 * `"on"` / `"off"` are explicit.
 * `"auto"` probes **once**, on the first `pipeline()` call, with a harmless
-  read-only `EXISTS` command against `/pipeline`:
+  read-only `GET` command against `/pipeline`:
   * a valid one-element `{"result": ...}` response decides `"on"`;
   * HTTP 400/403/404/405 — or a 200 payload that is not a valid pipeline
     response (e.g. not a list) — decides `"off"` (the gateway does not

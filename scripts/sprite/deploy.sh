@@ -36,7 +36,7 @@ for f in install_on_sprite.sh preflight_gateway.py soul_inspect.py; do
 done
 
 echo "== check the Sprite exists (this script never creates one)"
-"$SPRITE_BIN" exec -s "$SPRITE" -- true
+"$SPRITE_BIN" exec -s "$SPRITE" --no-stdin -- true
 
 echo "== push"
 "$SPRITE_BIN" file push -s "$SPRITE" "$WORK/app.tar.gz" /home/sprite/uncle-gus.tgz
@@ -47,5 +47,5 @@ echo "== push"
 echo "== install + register service"
 ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_PIPELINE=${REDIS_PIPELINE:-auto},GUS_RESET=${GUS_RESET:-0}"
 if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENVS="${ENVS},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
-"$SPRITE_BIN" exec -s "$SPRITE" --env "$ENVS" -- bash /home/sprite/install_on_sprite.sh
+"$SPRITE_BIN" exec -s "$SPRITE" --no-stdin --env "$ENVS" -- bash /home/sprite/install_on_sprite.sh
 echo "deployed $SHA to $SPRITE (soul: $SOUL_NAME)"

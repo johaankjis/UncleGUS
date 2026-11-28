@@ -60,9 +60,10 @@ def find_upstash(listing) -> list[str]:
             scalars = {k: v for k, v in node.items() if isinstance(v, (str, int, float, bool))}
             if "upstash" in json.dumps(scalars).lower():
                 url = node.get("gateway_base_url")
-                if not isinstance(url, str):
+                if not (isinstance(url, str) and url.startswith("http")):
                     url = next((v for v in scalars.values()
-                                if isinstance(v, str) and "/v1/gateway/" in v), None)
+                                if isinstance(v, str) and v.startswith("http") and "/v1/gateway/" in v),
+                               None)
                 if isinstance(url, str) and url.startswith("http"):
                     found.append(url)
             for v in node.values():
