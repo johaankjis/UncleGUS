@@ -170,7 +170,7 @@ def test_upstash_store_works_with_soul(tmp_path):
 # offline, httpx.MockTransport, no network.
 
 
-PROBE = [["EXISTS", "spritesoul:pipeline-probe"]]
+PROBE = [["GET", "spritesoul:pipeline-probe"]]
 
 
 def make_auto_store(handler):
@@ -433,3 +433,27 @@ def test_soul_over_gateway_without_pipeline_matches_fakeredis(tmp_path):
     for method, url, body, auth in singles:
         assert method == "POST" and url == BASE + "/" and auth is None
         assert isinstance(body, list) and isinstance(body[0], str)
+
+
+def test_auto_probe_runs_once_across_threads():
+    """M3A review: concurrent first calls share one probe (double-checked lock)."""
+    import threading
+    import time as _time
+
+    probes = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path.endswith("/pipeline") and body == PROBE:
+            probes.append(1)
+            _time.sleep(0.05)  # widen the race window
+            return httpx.Response(200, json=[{"result": None}])
+        return httpx.Response(200, json=[{"result": "OK"} for _ in body])
+
+    store = UpstashRedis("https://gw.test/upstash", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    threads = [threading.Thread(target=store.pipeline, args=([["SET", "k", "v"]],)) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(probes) == 1 and store.pipeline_mode == "on"

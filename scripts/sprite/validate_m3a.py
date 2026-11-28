@@ -36,6 +36,7 @@ class Run:
     def __init__(self, a):
         self.a = a
         self.log: list[str] = []
+        self._combined = False
         self.results: list[tuple[str, bool, str]] = []
 
     # -- plumbing ---------------------------------------------------------------
@@ -48,7 +49,15 @@ class Run:
             self.note(out[-3000:])
         if check and p.returncode != 0:
             raise RuntimeError(f"command failed ({p.returncode}): {' '.join(cmd)}\n{out[-2000:]}")
-        return p.stdout
+        return p.stdout if not self._combined else (p.stdout + "\n" + p.stderr)
+
+    def sprite_all(self, *args, **kw) -> str:
+        """Like sprite(), but returns stdout + stderr (CLIs differ on where they print)."""
+        self._combined = True
+        try:
+            return self.sprite(*args, **kw)
+        finally:
+            self._combined = False
 
     def on(self, *argv, check=True, timeout=180) -> str:
         return self.sprite("exec", "-s", self.a.sprite, "--", *argv, check=check, timeout=timeout)
@@ -76,17 +85,38 @@ class Run:
         self.note(f"   chat seq={r['state']['seq']} mood={r['mood']} reply={r['reply']!r}")
         return r
 
-    def wait_new_process(self, after_iso: str, what: str, tries: int = 90) -> dict:
-        """Poll until Gus answers from a process started after `after_iso`."""
+    def process_marker(self) -> tuple[str, str | None]:
+        """(awake_since, soul boot id) of the Gus process answering right now."""
+        s = self.api("/api/state")
+        try:
+            boot = self.inspect()["external"].get("boot")
+        except Exception:  # noqa: BLE001
+            boot = None
+        return s["awake_since"], boot
+
+    def wait_new_process(self, prev: tuple[str, str | None], what: str, tries: int = 90) -> dict:
+        """Poll until a NEW Gus process answers: its awake_since is later than the previous
+        process's own awake_since (that one started seconds/minutes ago, so second precision
+        cannot hide a fast restart), or the soul's boot id in Upstash changed (every
+        successful startup reconcile writes a fresh one). Right after `sprite restore` or a
+        restart returns, the old process may still answer: that is not accepted."""
+        prev_awake, prev_boot = prev
+        last = "no answer yet"
         for _ in range(tries):
             try:
                 s = self.api("/api/state")
-                if s["awake_since"] > after_iso:
+                last = f"awake_since={s['awake_since']} (previous {prev_awake})"
+                if s["awake_since"] > prev_awake:
+                    return s
+                boot = self.inspect()["external"].get("boot")
+                last += f", boot={boot} (previous {prev_boot})"
+                if prev_boot and boot and boot != prev_boot:
                     return s
             except Exception as e:  # noqa: BLE001 - the VM is restarting
-                self.note(f"   waiting for {what}: {str(e).splitlines()[0][:120]}")
+                last = f"error: {str(e).splitlines()[0][:160]}"
+            self.note(f"   waiting for a new Gus process after {what}: {last}")
             time.sleep(self.a.poll_s)
-        raise RuntimeError(f"Gus did not come back after {what}")
+        raise RuntimeError(f"no new Gus process after {what}; last seen: {last}")
 
     # -- the demonstration ----------------------------------------------------------
     def run(self) -> bool:
@@ -103,9 +133,10 @@ class Run:
         # A real Sprite has a *.sprites.app URL; the local rehearsal shim does not, so a
         # rehearsal can never report P1 as passed.
         real = bool(re.search(r"https://[\w.-]+\.sprites\.app", info))
+        url = next((m.group(0) for m in [re.search(r"https://[\w.-]+\.sprites\.app\S*", info)] if m), None)
         self.proof("P1 runs on a real Fly Sprite", real and "gus" in svc and s0.get("mood") is not None,
-                   f"deployed {sha or '?'}; {osrel.strip().splitlines()[0][:100]}; service listed; "
-                   f"url info: {info.strip().splitlines()[0][:100] if info.strip() else 'n/a'}")
+                   f"deployed {sha or '?'}; {osrel.strip().splitlines()[0][:100]}; "
+                   f"gus service listed: {'gus' in svc}; sprites.app URL: {url or 'NONE'}")
 
         # P2: external memory through the Upstash connector
         mem = s0.get("memory", {})
@@ -122,6 +153,7 @@ class Run:
                    f"seq {before['state']['seq']} id {a_id} present externally: {a_id in ext_ids}; "
                    f"external seqs {ins0['external']['seqs']}")
         restores_before = len(ins0["external"]["restores"])
+        lessons_before = len(ins0["external"]["lessons"])
 
         if not a.yes_real_restore:
             self.note("\n--yes-real-restore not given: stopping before the checkpoint (plan only).")
@@ -129,14 +161,18 @@ class Run:
             return all(ok for _, ok, _ in self.results)
 
         # P3: a real checkpoint
-        out = self.sprite("checkpoint", "create", "-s", a.sprite, "--comment",
-                          f"m3a before-dinner {a.soul}")
-        m = re.search(r"Checkpoint created:\s*(\S+)", out) or re.search(r"\b(v\d+)\b", out)
+        out = self.sprite_all("checkpoint", "create", "-s", a.sprite, "--comment",
+                              f"m3a before-dinner {a.soul}")
+        m = (re.search(r"Checkpoint created:\s*(v\d+)\b", out)
+             or re.search(r"(?:^|\s)(v\d+)(?=\s|$)", out, re.M))
         version = m.group(1) if m else None
-        listing = self.sprite("checkpoint", "list", "-s", a.sprite, check=False)
+        listing = self.sprite_all("checkpoint", "list", "-s", a.sprite, check=False)
+        listed = bool(version) and re.search(rf"(?:^|\s){re.escape(version)}(?=\s|$)", listing, re.M)
         cp_local = self.inspect()["local"]
-        self.proof("P3 real Sprite checkpoint created", bool(version) and version in listing,
-                   f"version={version}; local seqs at checkpoint {cp_local['seqs']}")
+        self.proof("P3 real Sprite checkpoint created", bool(listed),
+                   f"version={version}; listed={bool(listed)}; local seqs at checkpoint {cp_local['seqs']}")
+        if not version:
+            raise RuntimeError("could not read the checkpoint version from `sprite checkpoint create`")
 
         # P4: more events after the checkpoint
         b = self.chat("After the checkpoint: write me a poem about gravy")
@@ -146,19 +182,25 @@ class Run:
         erased = {b["state"]["seq"]: loc1.get(b["state"]["seq"]), c["state"]["seq"]: loc1.get(c["state"]["seq"])}
         ext1 = {e["id"] for e in ins1["external"]["events"]}
         self.proof("P4 additional events recorded (local + external)",
-                   all(erased.values()) and all(i in ext1 for i in erased.values()),
+                   len(erased) == 2 and all(erased.values()) and all(i in ext1 for i in erased.values())
+                   and min(erased) > max(cp_local["seqs"], default=0),
                    f"new seqs {sorted(erased)} ids {list(erased.values())}")
 
         # P5: a real restore removes them from the disk
-        t_restore = self.api("/api/state")["server_time"]
+        prev = self.process_marker()
         self.sprite("restore", "-s", a.sprite, version, timeout=600)
-        s2 = self.wait_new_process(t_restore, "restore")
+        s2 = self.wait_new_process(prev, "restore")
         ins2 = self.inspect()
         loc2_ids = {e["id"] for e in ins2["local"]["events"]}
-        gone = [i for i in erased.values() if i not in loc2_ids]
+        gone = [i for i in erased.values() if i is not None and i not in loc2_ids]
+        kept_cp = [e["id"] for e in cp_local["events"] if e["id"] in loc2_ids]
+        # The disk must be the CHECKPOINT's disk: post-checkpoint events gone AND every
+        # pre-checkpoint event still there (a wiped disk must not pass).
         self.proof("P5 restore removed the post-checkpoint events from the local journal",
-                   len(gone) == len(erased),
-                   f"erased ids absent locally: {len(gone)}/{len(erased)}; local seqs now {ins2['local']['seqs']}")
+                   all(erased.values()) and a_id is not None and a_id in loc2_ids
+                   and len(gone) == len(erased) and len(kept_cp) == len(cp_local["events"]),
+                   f"erased ids absent locally: {len(gone)}/{len(erased)}; checkpoint events kept: "
+                   f"{len(kept_cp)}/{len(cp_local['events'])}; local seqs now {ins2['local']['seqs']}")
 
         # P6: detection
         rb = s2["rollback"]
@@ -182,16 +224,17 @@ class Run:
         hist = self.api("/api/history")["messages"]
         lost_hist = [m["text"] for m in hist if m.get("lost") and m["role"] == "user"]
         self.proof("P7 external memory and lessons survive the restore",
-                   all(i in ext3 for i in erased.values()) and lessons and ins3["external"]["lessons"]
+                   all(i in ext3 for i in erased.values()) and lessons
+                   and len(ins3["external"]["lessons"]) > lessons_before
                    and len(lost_hist) == len(erased)
                    and len(ins3["external"]["restores"]) == restores_before + 1,
                    f"erased ids still external: {all(i in ext3 for i in erased.values())}; lessons={lessons}; "
                    f"history lost turns={lost_hist}; restores={len(ins3['external']['restores'])}")
 
         # P8: restart does not re-report
-        t_restart = self.api("/api/state")["server_time"]
+        prev = self.process_marker()
         self.on("sprite-env", "services", "restart", "gus")
-        s4 = self.wait_new_process(t_restart, "service restart")
+        s4 = self.wait_new_process(prev, "service restart")
         ins4 = self.inspect()
         self.proof("P8 restart does not duplicate the rollback report",
                    s4["memory"]["boot"] == "COLD_WAKE" and s4["rollback"]["detected"] is False

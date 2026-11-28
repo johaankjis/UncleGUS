@@ -68,6 +68,7 @@ def external_view(gateway: str, soul: str) -> dict:
     return {
         "seq_key": cmd(gateway, "GET", k + "seq"),
         "heartbeat": cmd(gateway, "GET", k + "heartbeat"),
+        "boot": cmd(gateway, "GET", k + "boot"),
         "events": events,
         "seqs": seqs,
         "restores": restores,

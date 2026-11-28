@@ -4,7 +4,8 @@
 #
 # Required env: REDIS_GATEWAY, SOUL_NAME
 # Optional env: REDIS_PIPELINE (auto|on|off, default auto), OLLAMA_GATEWAY, GUS_MODEL,
-#               GUS_HOME (default /home/sprite/.gus), APP_DIR (default /home/sprite/uncle-gus)
+#               GUS_HOME (default /home/sprite/.gus), APP_DIR (default /home/sprite/uncle-gus),
+#               GUS_RESET=1 to wipe GUS_HOME first (use with a NEW SOUL_NAME: a fresh body)
 set -euo pipefail
 : "${REDIS_GATEWAY:?REDIS_GATEWAY is required (Upstash connector gateway URL)}"
 : "${SOUL_NAME:?SOUL_NAME is required (fresh name per validation run)}"
@@ -20,7 +21,8 @@ rm -rf "$APP_DIR" && mv "$APP_DIR.new" "$APP_DIR"
 cd "$APP_DIR"
 
 echo "== python deps"
-if [ ! -x .venv/bin/python ]; then
+if ! .venv/bin/python -m pip --version >/dev/null 2>&1; then   # missing or half-built venv
+  rm -rf .venv
   if ! python3 -m venv .venv 2>/dev/null; then          # some images lack ensurepip
     rm -rf .venv && python3 -m venv --without-pip .venv
     curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python - -q
@@ -31,6 +33,11 @@ fi
 .venv/bin/python -c "import fastapi, httpx, uvicorn, spritesoul, gus.main; print('imports ok')"
 
 echo "== service"
+if [ "${GUS_RESET:-0}" = "1" ]; then
+  echo "   GUS_RESET=1: wiping $GUS_HOME (local journal) for a fresh body"
+  sprite-env services stop gus >/dev/null 2>&1 || true
+  rm -rf "$GUS_HOME"
+fi
 mkdir -p "$GUS_HOME"
 ENV="MOCK_CONNECTORS=0,REDIS_GATEWAY=${REDIS_GATEWAY},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
 ENV="${ENV},SOUL_NAME=${SOUL_NAME},GUS_HOME=${GUS_HOME}"

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 
 import httpx
@@ -369,7 +370,9 @@ class UpstashRedis:
     # Statuses that mean "the gateway does not proxy /pipeline" (not
     # "unreachable"): the connector page promises individual commands only.
     _PIPELINE_REJECTED = (400, 403, 404, 405)
-    _PROBE_CMD = ("EXISTS", "spritesoul:pipeline-probe")
+    # GET: the most basic key/value read, explicitly within what Fly's Upstash
+    # connector supports (key/value, hash, list, set commands).
+    _PROBE_CMD = ("GET", "spritesoul:pipeline-probe")
 
     def __init__(self, base_url, timeout=5.0, client=None, pipeline="auto"):
         if pipeline not in self.PIPELINE_MODES:
@@ -383,6 +386,7 @@ class UpstashRedis:
         # The decided mode: the explicit config for "on"/"off", None until
         # the probe decides for "auto".
         self._pipeline_mode = None if pipeline == "auto" else pipeline
+        self._probe_lock = threading.Lock()  # probe at most once across threads
 
     # -- store interface ------------------------------------------------------
 
@@ -399,7 +403,9 @@ class UpstashRedis:
     def pipeline(self, cmds):
         body = [list(c) for c in cmds]
         if self._pipeline == "auto" and self._pipeline_mode is None:
-            self._probe_pipeline()  # may raise (undecided) or decide
+            with self._probe_lock:
+                if self._pipeline_mode is None:  # another thread may have decided
+                    self._probe_pipeline()  # may raise (undecided) or decide
         if self._pipeline_mode == "off":
             return self._pipeline_singles(body)
         return self._pipeline_via_endpoint(body)

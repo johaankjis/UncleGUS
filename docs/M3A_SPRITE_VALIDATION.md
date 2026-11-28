@@ -31,8 +31,8 @@ Anything still unknown is marked **UNKNOWN** and is checked by the preflight ste
    **REST URL** (`https://<name>.upstash.io`) and the **standard REST token** (NOT the Read Only token:
    spritesoul writes).
 4. **Upstash connector in Fly.** Dashboard, your org, **Sprites → Connectors → Add connector**, choose
-   **Upstash Redis**, paste REST URL + standard token. Access policy: **Name prefix = `uncle-`** (deny by
-   default otherwise). Saving runs a `PING` test. Note: the connector's URL is immutable (new DB means a
+   **Upstash Redis**, paste REST URL + standard token. Access policy: turn **off "Allow all sprites"**, then set
+   **Name prefix = `uncle-`** (deny by default otherwise). Saving runs a `PING` test. Note: the connector's URL is immutable (new DB means a
    new connector). The connector page shows a **usage snippet** with the gateway base URL; keep it.
 
 Nothing secret ever goes onto the Sprite or into this repo: the gateway injects the token.
@@ -50,7 +50,7 @@ Nothing secret ever goes onto the Sprite or into this repo: the gateway injects 
 
 ```bash
 # G2: create the Sprite (approval required). Name must match the connector prefix "uncle-".
-sprite create uncle-gus-m3a --skip-console
+sprite create --skip-console uncle-gus-m3a
 sprite use uncle-gus-m3a
 
 # G3a: preflight the connector FROM INSIDE the Sprite (stdlib only, no deploy needed)
@@ -63,7 +63,7 @@ export REDIS_GATEWAY="<gateway URL printed above>"
 
 # G3b: deploy one exact commit (no git push needed: git archive + sprite file push)
 export SOUL_NAME="gus_m3a_$(date -u +%Y%m%d%H%M)"     # fresh soul per run
-SPRITE=uncle-gus-m3a scripts/sprite/deploy.sh <M3A integration SHA>
+SPRITE=uncle-gus-m3a GUS_RESET=1 scripts/sprite/deploy.sh <M3A integration SHA>   # GUS_RESET: fresh local journal
 #   -> prints "imports ok" and a state line with "backend": "upstash", "degraded": false
 
 # G3c: plan-only validation (no checkpoint, no restore): proves P1 and P2
@@ -114,7 +114,7 @@ is for the demo video later (M5).
 | preflight: SET fails | Connector uses the Read Only token; replace with the standard token (new connector if needed). |
 | `degraded: true` after deploy | `sprite exec -- tail -n 50 /.sprite/logs/services/gus.log`; rerun preflight; try `REDIS_PIPELINE=off`. |
 | restore wait times out | `sprite exec -- sprite-env services list`; `sprite-env services restart gus`; read the log. |
-| a proof FAILs | Evidence file has the full transcript. Do NOT re-run on the same soul: redeploy with a new `SOUL_NAME`. |
+| a proof FAILs | Evidence file has the full transcript. Do NOT re-run on the same soul: redeploy with a new `SOUL_NAME` **and `GUS_RESET=1`** (wipes the Sprite's old local journal, so the new soul boots NEWBORN instead of resyncing the old run). |
 | start over | `sprite restore <first checkpoint>` or destroy and recreate the Sprite; old souls in Upstash are harmless (`soul:<old name>:*`). |
 
 Inspect at any time (read-only): `sprite exec -- python3 /home/sprite/soul_inspect.py --gateway "$REDIS_GATEWAY" --soul "$SOUL_NAME"`.

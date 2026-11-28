@@ -122,7 +122,6 @@ def do_exec(argv: list[str]) -> int:
             return 0
         if argv[2] == "restart" and argv[3] == "gus":
             stop_gus()
-            time.sleep(1.1)  # awake_since has second precision
             start_gus()
             return 0
         print(f"unsupported in rehearsal: {argv}", file=sys.stderr)
@@ -166,7 +165,6 @@ def main() -> int:
         stop_gus()
         shutil.rmtree(HOME)
         shutil.copytree(ROOT / "checkpoints" / v, HOME)
-        time.sleep(1.1)
         start_gus()
         print(f"Restoring {v} (rehearsal)")
         return 0

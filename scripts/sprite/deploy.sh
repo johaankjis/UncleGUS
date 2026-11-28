@@ -4,10 +4,11 @@
 #   SPRITE=uncle-gus-m3a REDIS_GATEWAY=https://api.sprites.dev/v1/gateway/... \
 #   SOUL_NAME=gus_m3a_$(date -u +%Y%m%d%H%M) scripts/sprite/deploy.sh [GIT_SHA]
 #
-# Does NOT create the Sprite (do that explicitly: `sprite create <name> --skip-console`).
+# Does NOT create the Sprite (do that explicitly: `sprite create --skip-console <name>`).
 # Ships the code with `git archive` + `sprite file push` (no git push needed); the
 # tarball carries DEPLOYED_SHA so the Sprite can report exactly what runs.
-# Optional env: REDIS_PIPELINE (auto|on|off), OLLAMA_GATEWAY, GUS_MODEL, SPRITE_BIN.
+# Optional env: REDIS_PIPELINE (auto|on|off), OLLAMA_GATEWAY, GUS_MODEL, SPRITE_BIN,
+#               GUS_RESET=1 (wipe the Sprite's local journal first; pair with a NEW SOUL_NAME).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 SPRITE_BIN="${SPRITE_BIN:-sprite}"
@@ -25,17 +26,26 @@ tar -rf "$WORK/app.tar" -C "$WORK" DEPLOYED_SHA
 gzip -9 "$WORK/app.tar"
 ls -l "$WORK/app.tar.gz"
 
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}"; do
+  case "$v" in *,*) echo "env value contains a comma (sprite exec --env is comma-separated): $v" >&2; exit 2 ;; esac
+done
+# Helper scripts come from the same commit as the app, not from the working tree.
+mkdir -p "$WORK/helpers"
+for f in install_on_sprite.sh preflight_gateway.py soul_inspect.py; do
+  git show "$SHA:scripts/sprite/$f" > "$WORK/helpers/$f"
+done
+
 echo "== check the Sprite exists (this script never creates one)"
 "$SPRITE_BIN" exec -s "$SPRITE" -- true
 
 echo "== push"
 "$SPRITE_BIN" file push -s "$SPRITE" "$WORK/app.tar.gz" /home/sprite/uncle-gus.tgz
-"$SPRITE_BIN" file push -s "$SPRITE" scripts/sprite/install_on_sprite.sh /home/sprite/install_on_sprite.sh
-"$SPRITE_BIN" file push -s "$SPRITE" scripts/sprite/preflight_gateway.py /home/sprite/preflight_gateway.py
-"$SPRITE_BIN" file push -s "$SPRITE" scripts/sprite/soul_inspect.py /home/sprite/soul_inspect.py
+"$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/install_on_sprite.sh" /home/sprite/install_on_sprite.sh
+"$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/preflight_gateway.py" /home/sprite/preflight_gateway.py
+"$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/soul_inspect.py" /home/sprite/soul_inspect.py
 
 echo "== install + register service"
-ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
+ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_PIPELINE=${REDIS_PIPELINE:-auto},GUS_RESET=${GUS_RESET:-0}"
 if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENVS="${ENVS},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
 "$SPRITE_BIN" exec -s "$SPRITE" --env "$ENVS" -- bash /home/sprite/install_on_sprite.sh
 echo "deployed $SHA to $SPRITE (soul: $SOUL_NAME)"

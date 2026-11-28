@@ -46,26 +46,34 @@ def http(method: str, url: str, body=None, timeout: float = 10.0):
         return status, raw.decode(errors="replace")[:500]
 
 
-def find_upstash(listing) -> list[dict]:
-    """The list format is only partly documented: search any nested dict that
-    mentions upstash and carries a gateway base URL."""
+def find_upstash(listing) -> list[str]:
+    """Gateway base URLs of Upstash connectors in the (partly documented) list.
+
+    Only a dict whose OWN scalar fields mention upstash counts (not a wrapper that
+    merely contains one), and its URL must be a gateway URL: `gateway_base_url`,
+    or any field whose value contains /v1/gateway/. Entries that are available but
+    not configured (they carry a setup_url instead) are ignored."""
     found = []
 
     def walk(node):
         if isinstance(node, dict):
-            text = json.dumps(node).lower()
-            url = node.get("gateway_base_url") or node.get("base_url") or node.get("url")
-            if "upstash" in text and isinstance(url, str) and url.startswith("http"):
-                found.append(node)
-                return
+            scalars = {k: v for k, v in node.items() if isinstance(v, (str, int, float, bool))}
+            if "upstash" in json.dumps(scalars).lower():
+                url = node.get("gateway_base_url")
+                if not isinstance(url, str):
+                    url = next((v for v in scalars.values()
+                                if isinstance(v, str) and "/v1/gateway/" in v), None)
+                if isinstance(url, str) and url.startswith("http"):
+                    found.append(url)
             for v in node.values():
-                walk(v)
+                if isinstance(v, (dict, list)):
+                    walk(v)
         elif isinstance(node, list):
             for v in node:
                 walk(v)
 
     walk(listing)
-    return found
+    return list(dict.fromkeys(found))
 
 
 def main() -> int:
@@ -75,25 +83,26 @@ def main() -> int:
     summary: dict = {"ok": False}
 
     print("== 1. gateway list")
-    status, listing = http("GET", LIST_URL)
-    summary["list_status"] = status
-    if status != 200:
-        print(f"   FAIL: {LIST_URL} -> {status} {listing!r}")
-        print("   (401 means this is not running inside a Sprite, or the Sprite has no access)")
-        if not args.gateway:
+    gateway = args.gateway
+    if gateway:
+        summary["list_status"] = None
+        print("   skipped (--gateway given)")
+    else:
+        status, listing = http("GET", LIST_URL)
+        summary["list_status"] = status
+        if status != 200:
+            print(f"   FAIL: {LIST_URL} -> {status} {listing!r}")
+            print("   (401 means this is not running inside a Sprite, or the Sprite has no access)")
             print(json.dumps(summary))
             return 1
-    else:
         print(json.dumps(listing, indent=2)[:4000])
-    gateway = args.gateway
-    if not gateway and status == 200:
         hits = find_upstash(listing)
         if not hits:
-            print("   FAIL: no Upstash connector visible to this Sprite.")
+            print("   FAIL: no configured Upstash connector visible to this Sprite.")
             print("   Check the connector exists and its access policy matches this Sprite's name.")
             print(json.dumps(summary))
             return 1
-        gateway = hits[0].get("gateway_base_url") or hits[0].get("base_url") or hits[0].get("url")
+        gateway = hits[0]
         if len(hits) > 1:
             print(f"   note: {len(hits)} Upstash connectors visible; using the first. Pass --gateway to choose.")
     gateway = gateway.rstrip("/")
@@ -119,7 +128,7 @@ def main() -> int:
         print("   Writes need the Upstash STANDARD REST token in the connector (not Read Only).")
 
     print("== 3. /pipeline support (informational)")
-    st, payload = http("POST", gateway + "/pipeline", [["EXISTS", "spritesoul:pipeline-probe"]])
+    st, payload = http("POST", gateway + "/pipeline", [["GET", "spritesoul:pipeline-probe"]])
     pipeline_ok = (st == 200 and isinstance(payload, list) and len(payload) == 1
                    and isinstance(payload[0], dict) and "result" in payload[0])
     summary["pipeline_supported"] = pipeline_ok
