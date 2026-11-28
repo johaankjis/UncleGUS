@@ -368,3 +368,38 @@ def test_rollback_found_after_degraded_boot_reloads_history(tmp_path):
         assert ("Before checkpoint", False) in users
 
     asyncio.run(after_restore())
+
+
+def test_history_reload_does_not_drop_a_concurrent_chat(tmp_path):
+    """Review M2 #4 (second pass): a recovery-time history reload racing a chat
+    must not lose or interleave the in-flight turn."""
+    from spritesoul import FakeRedis
+
+    cfg = _cfg(tmp_path, heartbeat_s=0.0)
+
+    class SlowBrain:
+        mode, model_name = "canned", None
+
+        async def reply(self, message, mood, body, history, memory=None):
+            await asyncio.sleep(0.05)
+            return f"re: {message}", "canned"
+
+        async def lesson_from_loss(self, labels):
+            return None
+
+    class SlowReadMemory(Memory):
+        def chat_history(self, limit=50):
+            snapshot = super().chat_history(limit)  # read first ...
+            time.sleep(0.15)  # ... then stall, so a chat can finish meanwhile
+            return snapshot
+
+    async def run():
+        gus = GusState(cfg, brain=SlowBrain(), memory=SlowReadMemory(cfg, store=FakeRedis()))
+        await gus.startup()
+        reload = asyncio.create_task(gus._load_history())
+        await asyncio.sleep(0)  # the reload starts reading before the chat lands
+        await gus.chat("in flight")
+        await reload
+        return [m["text"] for m in gus.history]
+
+    assert asyncio.run(run()) == ["in flight", "re: in flight"]

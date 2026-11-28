@@ -110,13 +110,16 @@ class GusState:
         await self._load_history()
 
     async def _load_history(self) -> None:
-        try:
-            remembered = await asyncio.to_thread(self.memory.chat_history, HISTORY_LIMIT)
-        except Exception:  # noqa: BLE001 - history is cosmetic; never block startup
-            logger.exception("could not load chat history from memory")
-            return
-        self.history.clear()
-        self.history.extend(remembered)
+        # Under the chat lock: a turn in flight finishes (and is recorded) first,
+        # so the reload can neither interleave with it nor drop it.
+        async with self._chat_lock:
+            try:
+                remembered = await asyncio.to_thread(self.memory.chat_history, HISTORY_LIMIT)
+            except Exception:  # noqa: BLE001 - history is cosmetic; never block startup
+                logger.exception("could not load chat history from memory")
+                return
+            self.history.clear()
+            self.history.extend(remembered)
 
     async def _after_reconcile(self, result) -> None:
         now = self.clock()

@@ -181,8 +181,10 @@ class Soul:
         try:
             if not self._mirror_event(ev):
                 # A different event lives at this seq in the store: the
-                # timelines forked. Never SET seq here (it would regress);
-                # let the next reconcile classify the fork.
+                # timelines forked. Never SET seq here (it would regress).
+                # Degrade too, so callers that retry while `degraded`
+                # (the documented recovery loop) reconcile the fork.
+                self._degrade("seq collision with the store; reconcile required")
                 self._needs_reconcile = True
         except SoulUnavailable as e:
             self._degrade(str(e))
@@ -655,39 +657,38 @@ class Soul:
         lost (degraded recording, a torn copy re-record), and skipping
         holes would lose it forever once later events land above it.
 
-        History *before* the latest rollback_detected event is only hole-
-        filled when that rollback was not a fork: forked originals are
-        preserved via their origin_id copies (pushing them at their old
-        seqs would resurrect a diverged timeline), and a pre-rd seq below
-        the store's held window was pruned -- never resurrect it. The
-        trailing prune removes anything pushed below the window again.
+        Never hole-filled (each would corrupt external history):
+          * any seq below the store's held window (``min_held``): it was
+            pruned, so re-pushing it would resurrect it, and a crash mid-push
+            would lower ``min_held`` so a later plain rollback reads the
+            pruned range as holes, i.e. a false fork. Checked for EVERY
+            event: degraded recording is local-only and lands above the
+            store's max, so a legitimate unsynced event is never below it.
+          * events before ANY diverged rollback_detected (not only the
+            latest one): they belong to the abandoned fork, which is kept
+            via its origin_id copies.
+          * any event whose id is the origin_id of a local copy.
         """
         keys = self._store([["HKEYS", self._k("events")]])[0] or []
         seqs = {s for s in (_safe_int(k) for k in keys) if s is not None}
         hash_max = max(seqs) if seqs else None
         min_held = min(seqs) if seqs else None
-        latest_rd = None
-        for i in range(len(self._events) - 1, -1, -1):
-            if self._events[i].kind == RD_KIND:
-                latest_rd = i
-                break
-        fill_pre_rd = (
-            latest_rd is None
-            or not bool(self._events[latest_rd].data.get("diverged"))
-        )
+        last_diverged_rd = -1
+        copied_ids = set()
+        for i, e in enumerate(self._events):
+            data = e.data if isinstance(e.data, dict) else {}
+            if e.kind == RD_KIND and data.get("diverged"):
+                last_diverged_rd = i
+            if data.get("origin_id"):
+                copied_ids.add(data["origin_id"])
         missing = []
         for i, e in enumerate(self._events):
             if e.seq in seqs:
                 continue  # write-once: never try to touch an occupied seq
-            after_rd = latest_rd is None or i > latest_rd
-            if not after_rd:
-                # pre-rd history: forked timelines are preserved via their
-                # origin_id copies, and a seq below the store's held window
-                # was pruned -- never resurrect either.
-                if not fill_pre_rd:
-                    continue
-                if min_held is not None and e.seq < min_held:
-                    continue
+            if min_held is not None and e.seq < min_held:
+                continue  # pruned: never resurrect
+            if i < last_diverged_rd or e.id in copied_ids:
+                continue  # abandoned fork timeline, preserved via its copies
             missing.append(e)
         head = self._events[-1].seq if self._events else 0
         seq_int = _safe_int(self._seen_seq_val)
