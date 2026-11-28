@@ -12,6 +12,37 @@ Redis via a Sprites gateway URL, or any Redis-like backend). On boot,
 Gus is the demo; this library is the product. Stdlib + `httpx` only, nothing
 Gus-specific.
 
+## Gateway note: `/pipeline` may not be proxied
+
+The Fly Sprites Upstash connector proxies **individual** commands
+(`POST {base_url}/`); `/pipeline` may or may not be available through a given
+gateway. `UpstashRedis` therefore takes a `pipeline=` mode:
+
+```python
+store = UpstashRedis(base_url)                    # pipeline="auto" (default)
+store = UpstashRedis(base_url, pipeline="on")     # always POST /pipeline
+store = UpstashRedis(base_url, pipeline="off")    # one command per request
+```
+
+* `"on"` / `"off"` are explicit.
+* `"auto"` probes **once**, on the first `pipeline()` call, with a harmless
+  read-only `EXISTS` command against `/pipeline`:
+  * a valid one-element `{"result": ...}` response decides `"on"`;
+  * HTTP 400/403/404/405 — or a 200 payload that is not a valid pipeline
+    response (e.g. not a list) — decides `"off"` (the gateway does not
+    proxy `/pipeline`);
+  * a transport error, timeout, 5xx or unparseable JSON raises
+    `SoulUnavailable` **without deciding** — the next call probes again.
+* In `"off"` mode each command is sent individually, in order; the first
+  error raises and the remaining commands are never sent. Upstash pipelines
+  are *not* atomic and nothing here relies on pipeline atomicity, so the two
+  wires are semantically equivalent.
+* Only the probe ever decides. A failing *real* pipeline call is never
+  replayed command-by-command (earlier commands may already have applied).
+
+The decided mode is exposed read-only as `store.pipeline_mode`
+(`None` until the probe runs in `"auto"`) for diagnostics.
+
 ## Quick start
 
 ```python
@@ -90,22 +121,37 @@ body gets detected instead of swallowing the old one forever.
    store write; a crash in between reads as `RESYNC`, never a false alarm.
 3. **Write once externally** — a seq in the store's `events` hash is never
    overwritten or deleted (only `event_cap` pruning removes, oldest-first).
-   A colliding different id at a seq is divergence, never an overwrite.
+   A colliding different id at a seq is divergence, never an overwrite. A
+   **partial** wipe (events hash flushed, `seq` key left behind) is caught
+   by the empty hash alone: `record()` refuses to write into it and
+   degrades, so the next reconcile resyncs the whole history instead of
+   stranding it below a lone event.
 4. **Reconcile is idempotent** — repeated reconciles, restarts, or crashes
    mid-handling yield exactly one `restores` record per rollback
    (deterministic `restore_id` + `restore_ids` set + list-scan dedupe).
+   Fork originals are skipped only once an `origin_id` copy **actually
+   exists** locally — a crash after the local `rollback_detected` but
+   before the copies were written (plus a store wipe) never drops them:
+   the recovery resync pushes them as-is.
 5. **Divergence detected by event id** at the shared head, both directions
    (local behind or ahead of the store); forked local events are preserved
    via re-recorded copies.
 6. **Torn writes tolerated** — a corrupt last journal line, or a `seq` file
    disagreeing with the journal, never crashes: the last valid event wins.
+   A `synced` watermark left **ahead** of the torn journal (it counted
+   events the journal no longer holds) is clamped to the last valid seq and
+   persisted before the next append, so a crash in between cannot re-open
+   the hole for the event just written.
 7. **Degraded mode** — store failures never raise to callers; the journal
    keeps recording (locally only); `retry()`/next reconcile resyncs
    everything missed. `degraded` stays `True` until a *successful*
    `reconcile()`/`retry()`: reads (`lessons`, `recent`, `restores`) and
    write-behinds (`heartbeat`, `add_lesson`) never clear it, so a caller
    that retries "while degraded" keeps retrying until the timelines are
-   really re-confirmed.
+   really re-confirmed. A **legacy** directory (from before the watermark
+   existed) freezes its "everything so far was confirmed" assumption at
+   the first append, so events recorded after that are never mistaken for
+   pruned common history.
 8. **Monotonic store seq key** — the `seq` key only ever moves forward
    (a colliding `HSETNX` never touches it), self-heals when a torn write
    leaves it missing or behind, and always equals the highest stored seq

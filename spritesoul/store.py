@@ -333,18 +333,64 @@ class UpstashRedis:
     * ``POST {base_url}/pipeline`` body ``[[...], ...]``
       -> ``[{"result": ...}, ...]``
 
-    ``client`` can inject an ``httpx.Client`` (e.g. with ``MockTransport``)
-    for offline tests. Errors: transport failure, non-200, malformed JSON, or
-    any ``{"error": ...}`` in the response (including inside pipeline
-    elements) raise ``SoulUnavailable``.
+    **Gateway note:** the Fly Sprites Upstash connector proxies *individual*
+    commands; ``/pipeline`` may or may not be proxied by a given gateway. The
+    ``pipeline=`` parameter decides how :meth:`pipeline` sends its batch:
+
+    * ``"on"`` -- always ``POST {base_url}/pipeline`` (the classic wire).
+    * ``"off"`` -- send each command one by one via :meth:`execute`
+      (``POST {base_url}/``), in order. The first error raises
+      :class:`SoulUnavailable` and the remaining commands are never sent.
+      Upstash pipelines are *not* atomic, and nothing in spritesoul relies
+      on pipeline atomicity, so this is semantically equivalent.
+    * ``"auto"`` (default) -- probe once, on the first :meth:`pipeline`
+      call, with a harmless read-only ``EXISTS`` pipeline against
+      ``/pipeline``:
+
+      * a valid one-element ``{"result": ...}`` response decides ``"on"``;
+      * HTTP 400/403/404/405 -- or a 200 payload that is not a valid
+        pipeline response (e.g. not a list) -- means the gateway does not
+        proxy ``/pipeline``, and decides ``"off"``;
+      * a transport error, timeout, 5xx or unparseable JSON raises
+        ``SoulUnavailable`` **without deciding** (the next call probes
+        again): only the probe ever decides, and only from a definitive
+        answer. A failing *real* pipeline is never replayed command by
+        command -- earlier commands may already have applied.
+
+    The decided mode is exposed read-only as :attr:`pipeline_mode`
+    (``None`` until the probe runs in ``"auto"``). ``client`` can inject an
+    ``httpx.Client`` (e.g. with ``MockTransport``) for offline tests. Errors:
+    transport failure, non-200, malformed JSON, or any ``{"error": ...}`` in
+    the response (including inside pipeline elements) raise
+    ``SoulUnavailable``.
     """
 
-    def __init__(self, base_url, timeout=5.0, client=None):
+    PIPELINE_MODES = ("auto", "on", "off")
+    # Statuses that mean "the gateway does not proxy /pipeline" (not
+    # "unreachable"): the connector page promises individual commands only.
+    _PIPELINE_REJECTED = (400, 403, 404, 405)
+    _PROBE_CMD = ("EXISTS", "spritesoul:pipeline-probe")
+
+    def __init__(self, base_url, timeout=5.0, client=None, pipeline="auto"):
+        if pipeline not in self.PIPELINE_MODES:
+            raise ValueError(
+                f"pipeline must be one of {self.PIPELINE_MODES}, not {pipeline!r}"
+            )
         self.base_url = str(base_url).rstrip("/")
         self._client = client if client is not None else httpx.Client(timeout=timeout)
         self._owns_client = client is None
+        self._pipeline = pipeline
+        # The decided mode: the explicit config for "on"/"off", None until
+        # the probe decides for "auto".
+        self._pipeline_mode = None if pipeline == "auto" else pipeline
 
     # -- store interface ------------------------------------------------------
+
+    @property
+    def pipeline_mode(self):
+        """The pipeline mode in effect: "on" | "off", or None while the
+        "auto" probe has not decided yet (diagnostics)."""
+        return self._pipeline_mode
 
     def execute(self, cmd):
         payload = self._post("/", list(cmd))
@@ -352,6 +398,15 @@ class UpstashRedis:
 
     def pipeline(self, cmds):
         body = [list(c) for c in cmds]
+        if self._pipeline == "auto" and self._pipeline_mode is None:
+            self._probe_pipeline()  # may raise (undecided) or decide
+        if self._pipeline_mode == "off":
+            return self._pipeline_singles(body)
+        return self._pipeline_via_endpoint(body)
+
+    # -- internals --------------------------------------------------------------
+
+    def _pipeline_via_endpoint(self, body):
         payload = self._post("/pipeline", body)
         if not isinstance(payload, list):
             raise SoulUnavailable("unexpected pipeline response: not a list")
@@ -359,7 +414,43 @@ class UpstashRedis:
             raise SoulUnavailable("pipeline response length mismatch")
         return [self._result(el) for el in payload]
 
-    # -- internals --------------------------------------------------------------
+    def _pipeline_singles(self, body):
+        """Send each command individually, in order. Semantically equivalent
+        to /pipeline (Upstash pipelines are not atomic): the first error
+        raises and the remaining commands are never sent."""
+        return [self.execute(cmd) for cmd in body]
+
+    def _probe_pipeline(self):
+        """Decide pipeline support with ONE harmless read-only probe against
+        ``/pipeline``. Never decides from anything that might equally mean
+        "unreachable" (transport error, timeout, 5xx, bad JSON): those raise
+        SoulUnavailable and leave the decision to the next call."""
+        url = self.base_url + "/pipeline"
+        try:
+            r = self._client.post(url, json=[self._PROBE_CMD])
+        except httpx.HTTPError as e:
+            raise SoulUnavailable(
+                f"pipeline probe to {url} failed: {e}"
+            ) from e
+        if r.status_code in self._PIPELINE_REJECTED:
+            # The gateway rejects / does not route /pipeline: it speaks
+            # individual commands only (Fly's Upstash connector page).
+            self._pipeline_mode = "off"
+            return
+        if r.status_code != 200:
+            # 5xx and anything else unexpected: unreachable-ish, no decision.
+            raise SoulUnavailable(f"{url} returned HTTP {r.status_code}")
+        try:
+            payload = r.json()
+        except ValueError as e:
+            raise SoulUnavailable(f"{url} returned invalid JSON") from e
+        if (isinstance(payload, list) and len(payload) == 1
+                and isinstance(payload[0], dict) and "result" in payload[0]):
+            self._pipeline_mode = "on"
+            return
+        # 200, but not a valid one-element pipeline response: the endpoint
+        # is not speaking Upstash pipeline semantics -> single commands.
+        self._pipeline_mode = "off"
 
     @staticmethod
     def _result(payload):

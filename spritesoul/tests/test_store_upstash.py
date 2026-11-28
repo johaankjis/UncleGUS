@@ -11,9 +11,12 @@ from spritesoul import SoulUnavailable, UpstashRedis
 BASE = "https://api.sprites.dev/v1/gateway/upstash/conn123"
 
 
-def make_store(handler):
+def make_store(handler, pipeline="on"):
+    """Explicit pipeline="on": these tests exercise the /pipeline endpoint's
+    wire format and error mapping; the auto/gateway probe behavior has its
+    own tests below."""
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    return UpstashRedis(BASE, client=client)
+    return UpstashRedis(BASE, client=client, pipeline=pipeline)
 
 
 def capture_handler(seen, response):
@@ -158,3 +161,275 @@ def test_upstash_store_works_with_soul(tmp_path):
     r = soul.reconcile()
     assert r.kind == "NEWBORN"
     assert state["soul:gus:boot"] == soul.boot_id
+
+
+# -- pipeline modes (M3A): the gateway may not proxy /pipeline ------------------
+#
+# The Fly Sprites Upstash connector page promises individual commands only,
+# so a Soul routed through it must survive /pipeline being rejected. All
+# offline, httpx.MockTransport, no network.
+
+
+PROBE = [["EXISTS", "spritesoul:pipeline-probe"]]
+
+
+def make_auto_store(handler):
+    """UpstashRedis in default "auto" mode over a MockTransport."""
+    return UpstashRedis(BASE, client=httpx.Client(
+        transport=httpx.MockTransport(handler)))
+
+
+def test_invalid_pipeline_mode_rejected():
+    with pytest.raises(ValueError):
+        UpstashRedis(BASE, pipeline="sometimes")
+
+
+def test_pipeline_mode_property_before_and_after_decision():
+    assert make_auto_store(lambda r: httpx.Response(200, json=[])).pipeline_mode \
+        is None  # auto: undecided until the first pipeline call
+    assert UpstashRedis(BASE, pipeline="on").pipeline_mode == "on"
+    assert UpstashRedis(BASE, pipeline="off").pipeline_mode == "off"
+
+
+def test_pipeline_on_mode_never_probes():
+    urls = []
+
+    def handler(request):
+        urls.append(str(request.url))
+        return httpx.Response(200, json=[{"result": 1}])
+
+    store = UpstashRedis(BASE, pipeline="on", client=httpx.Client(
+        transport=httpx.MockTransport(handler)))
+    assert store.pipeline([["GET", "x"]]) == [1]
+    assert urls == [BASE + "/pipeline"]  # exactly one request: no probe
+
+
+def test_pipeline_off_mode_sends_each_command_individually():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, str(request.url), json.loads(request.content),
+                     request.headers.get("authorization")))
+        return httpx.Response(200, json={"result": "OK"})
+
+    store = UpstashRedis(BASE, pipeline="off", client=httpx.Client(
+        transport=httpx.MockTransport(handler)))
+    assert store.pipeline_mode == "off"
+    out = store.pipeline([["SET", "a", "1"], ["GET", "a"], ["HLEN", "h"]])
+    assert out == ["OK", "OK", "OK"]
+    # exact request format: POST {base}/ with a single command, no auth header
+    assert seen == [
+        ("POST", BASE + "/", ["SET", "a", "1"], None),
+        ("POST", BASE + "/", ["GET", "a"], None),
+        ("POST", BASE + "/", ["HLEN", "h"], None),
+    ]
+
+
+def test_pipeline_off_mode_first_error_stops_the_batch():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 2:
+            return httpx.Response(500, text="boom")
+        return httpx.Response(200, json={"result": 1})
+
+    store = UpstashRedis(BASE, pipeline="off", client=httpx.Client(
+        transport=httpx.MockTransport(handler)))
+    with pytest.raises(SoulUnavailable):
+        store.pipeline([["SET", "a", "1"], ["GET", "a"], ["SET", "b", "2"]])
+    assert bodies == [["SET", "a", "1"], ["GET", "a"]]  # third never sent
+
+
+def test_auto_mode_pipeline_supported_decides_on():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append((str(request.url), body))
+        if body == PROBE:
+            return httpx.Response(200, json=[{"result": 0}])
+        assert isinstance(body[0], list)
+        return httpx.Response(200, json=[{"result": "OK"} for _ in body])
+
+    store = make_auto_store(handler)
+    assert store.pipeline_mode is None
+    out = store.pipeline([["GET", "x"], ["GET", "y"]])
+    assert out == ["OK", "OK"]
+    assert store.pipeline_mode == "on"
+    # the probe ran first (to /pipeline), then the real call, then no more probes
+    assert seen[:2] == [(BASE + "/pipeline", PROBE),
+                       (BASE + "/pipeline", [["GET", "x"], ["GET", "y"]])]
+    store.pipeline([["SET", "a", "1"]])
+    assert len(seen) == 3  # no re-probe on later calls
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 405])
+def test_auto_mode_gateway_rejects_pipeline_decides_off(status):
+    state, seen = {}, []
+
+    def handler(request):
+        if str(request.url) == BASE + "/pipeline":
+            return httpx.Response(status, text="gateway proxies individual "
+                                                "commands only")
+        cmd = json.loads(request.content)
+        seen.append((str(request.url), cmd, request.headers.get("authorization")))
+        if cmd[0] == "SET":
+            state[cmd[1]] = cmd[2]
+            return httpx.Response(200, json={"result": "OK"})
+        if cmd[0] == "GET":
+            return httpx.Response(200, json={"result": state.get(cmd[1])})
+        return httpx.Response(200, json={"result": 0})
+
+    store = make_auto_store(handler)
+    out = store.pipeline([["SET", "k", "v"], ["GET", "k"]])
+    assert out == ["OK", "v"]  # correct results, command by command
+    assert store.pipeline_mode == "off"
+    # every real request was a single POST {base}/, no Authorization header
+    assert seen == [(BASE + "/", ["SET", "k", "v"], None),
+                    (BASE + "/", ["GET", "k"], None)]
+
+
+def test_auto_mode_200_non_list_payload_decides_off():
+    def handler(request):
+        return httpx.Response(200, json={"error": "use single commands"})
+
+    store = make_auto_store(handler)
+    with pytest.raises(SoulUnavailable):
+        store.pipeline([["GET", "x"]])  # probe -> off; then the single fails
+    assert store.pipeline_mode == "off"  # but the decision was made
+
+
+@pytest.mark.parametrize("boom", [
+    "transport",      # ConnectError from the transport
+    500, 502, 503,     # upstream/gateway errors
+    "badjson",        # 200 with an unparseable body
+])
+def test_auto_mode_probe_undecidable_raises_and_decides_nothing(boom):
+    def handler(request):
+        if boom == "transport":
+            raise httpx.ConnectError("no route to host")
+        if boom == "badjson":
+            return httpx.Response(200, text="<html>not json")
+        return httpx.Response(boom, text="unreachable-ish")
+
+    store = make_auto_store(handler)
+    with pytest.raises(SoulUnavailable):
+        store.pipeline([["GET", "x"]])
+    assert store.pipeline_mode is None  # undecided: probe again next call
+
+
+def test_auto_mode_probe_transport_error_then_later_probe_decides():
+    fail = [True]
+
+    def handler(request):
+        if fail[0]:
+            raise httpx.ConnectError("no route to host")
+        body = json.loads(request.content)
+        if body == PROBE:
+            return httpx.Response(200, json=[{"result": 0}])
+        assert isinstance(body[0], list)
+        return httpx.Response(200, json=[{"result": "OK"} for _ in body])
+
+    store = make_auto_store(handler)
+    with pytest.raises(SoulUnavailable):
+        store.pipeline([["GET", "x"]])  # the store is unreachable
+    assert store.pipeline_mode is None
+    fail[0] = False  # the store comes back
+    assert store.pipeline([["GET", "x"], ["GET", "y"]]) == ["OK", "OK"]
+    assert store.pipeline_mode == "on"  # decided by the second probe only
+
+
+# -- a Soul end to end over a gateway WITHOUT /pipeline -----------------------
+
+
+def _tiny_emulator(fake, requests_log=None):
+    """A MockTransport handler that emulates the Upstash REST surface the
+    Sprites gateway exposes when it proxies INDIVIDUAL commands only:
+    POST {base}/ -> fake.execute(cmd); POST {base}/pipeline -> 404."""
+
+    def handler(request):
+        if requests_log is not None:
+            requests_log.append(
+                (request.method, str(request.url), json.loads(request.content),
+                 request.headers.get("authorization")))
+        if str(request.url) == BASE + "/pipeline":
+            return httpx.Response(
+                404, text="the gateway proxies individual commands only")
+        cmd = json.loads(request.content)
+        assert isinstance(cmd, list) and isinstance(cmd[0], str), cmd
+        try:
+            return httpx.Response(200, json={"result": fake.execute(cmd)})
+        except SoulUnavailable as e:
+            return httpx.Response(200, json={"error": str(e)})
+
+    return handler
+
+
+def test_soul_over_gateway_without_pipeline_matches_fakeredis(tmp_path):
+    """The whole reconcile/record/rollback lifecycle through UpstashRedis in
+    auto mode against a gateway with NO /pipeline (backed by a FakeRedis)
+    yields exactly the same outcomes as the same run over FakeRedis direct."""
+    import shutil
+
+    from helpers import SteadyClock, hash_events
+    from spritesoul import FakeRedis, Soul
+
+    def run(root, store):
+        home = root / "home"
+        clock = SteadyClock()
+        soul = Soul(name="gus", local_dir=home, store=store, clock=clock)
+        r0 = soul.reconcile()
+        for n in range(3):
+            soul.record("note", {"i": n})
+        snap = root / "cp"
+        shutil.copytree(home, snap)
+        invites = [soul.record("invite", {"to": x}) for x in ("lisa", "bob")]
+        shutil.rmtree(home)
+        shutil.copytree(snap, home)
+        s2 = Soul(name="gus", local_dir=home, store=store, clock=clock)
+        r = s2.reconcile()
+        lost = [(e.seq, e.kind, e.data) for e in r.lost_events]
+        after = s2.record("after", {})
+        s3 = Soul(name="gus", local_dir=home, store=store, clock=clock)
+        r3 = s3.reconcile()
+        return dict(newborn=r0.kind, boot=r.kind, lost=lost, r3=r3.kind,
+                    after=after.seq, store=store)
+
+    fake_direct = FakeRedis()
+    direct = run(tmp_path / "direct", fake_direct)
+
+    fake_via_gateway = FakeRedis()
+    requests_log = []
+    store = UpstashRedis(BASE, client=httpx.Client(
+        transport=httpx.MockTransport(_tiny_emulator(fake_via_gateway,
+                                                     requests_log))))
+    via = run(tmp_path / "via-gateway", store)
+    assert store.pipeline_mode == "off"  # the 404 probe decided single mode
+
+    assert via["newborn"] == direct["newborn"] == "NEWBORN"
+    assert via["boot"] == direct["boot"] == "ROLLED_BACK"
+    assert via["r3"] == direct["r3"] == "COLD_WAKE"
+    assert via["after"] == direct["after"]
+    assert via["lost"] == direct["lost"]
+    assert [seq for seq, *_ in via["lost"]] == [4, 5]
+    assert via["lost"][0][2] == {"to": "lisa"} and via["lost"][1][2] == {"to": "bob"}
+    # the two stores hold the same history (ids/boot_ids/restore_ids are
+    # per-run uuids; restore_id is derived from them)
+    def shape(fake):
+        out = {}
+        for s, v in hash_events(fake).items():
+            data = {k: val for k, val in v["data"].items() if k != "restore_id"}
+            out[s] = (v["kind"], data)
+        return out
+    assert shape(fake_via_gateway) == shape(fake_direct)
+    # and the gateway saw only well-formed single POSTs (no Authorization):
+    # the single /pipeline POST is the auto-mode probe itself
+    assert requests_log
+    probes = [r for r in requests_log if r[1] == BASE + "/pipeline"]
+    singles = [r for r in requests_log if r[1] != BASE + "/pipeline"]
+    assert len(probes) == 1 and probes[0][2] == PROBE
+    assert singles
+    for method, url, body, auth in singles:
+        assert method == "POST" and url == BASE + "/" and auth is None
+        assert isinstance(body, list) and isinstance(body[0], str)
