@@ -444,3 +444,25 @@ def test_redis_pipeline_setting_reaches_the_upstash_client(tmp_path):
         assert isinstance(store, UpstashRedis)
         assert store.pipeline_mode == decided  # auto decides on first use, via a probe
         store.close()
+
+
+def test_redis_wire_setting_reaches_the_upstash_client(tmp_path):
+    """REDIS_WIRE (auto|json|path) selects which Upstash REST wire
+    UpstashRedis speaks: the Sprites gateway connector only accepts the
+    path wire; direct Upstash URLs speak the classic JSON wire."""
+    from gus.memory import make_store
+    from spritesoul import UpstashRedis
+
+    gateway = "https://api.sprites.dev/v1/gateway/upstash/conn1"
+    for url, wire, decided in (
+        (gateway, "auto", "path"),   # /v1/gateway/ in the path -> connector
+        (gateway, "json", "json"),   # explicit override wins
+        ("https://cache-1.example.upstash.io", "auto", "json"),  # direct Upstash
+        ("https://cache-1.example.upstash.io", "path", "path"),  # explicit override
+    ):
+        cfg = _cfg(tmp_path, redis_gateway=url, mock_connectors=False,
+                   redis_wire=wire)
+        store = make_store(cfg)
+        assert isinstance(store, UpstashRedis)
+        assert store.wire_mode == decided  # auto resolves at construction, no probe
+        store.close()
