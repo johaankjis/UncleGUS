@@ -24,6 +24,7 @@ from pathlib import Path
 
 JOURNAL_NAME = "journal.jsonl"
 SEQ_NAME = "seq"
+SYNCED_NAME = "synced"  # highest local seq the store has confirmed (contiguous)
 
 
 @dataclass
@@ -144,6 +145,29 @@ def write_seq_file(local_dir, seq: int) -> None:
         os.fsync(f.fileno())
     os.replace(tmp, seq_path(d))
     _fsync_dir(d)
+
+
+def write_synced_file(local_dir, seq: int) -> None:
+    """Atomically record the sync watermark: every local event with
+    seq <= this value was confirmed in the store. Lives in local_dir, so it
+    rolls back with checkpoints -- exactly the knowledge the checkpoint had."""
+    d = Path(local_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / (SYNCED_NAME + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(str(int(seq)))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, d / SYNCED_NAME)
+    _fsync_dir(d)
+
+
+def read_synced_file(local_dir) -> int | None:
+    """None when absent or unreadable (directories from before the watermark)."""
+    try:
+        return int((Path(local_dir) / SYNCED_NAME).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
 
 
 def read_seq_file(local_dir) -> int | None:

@@ -403,3 +403,29 @@ def test_history_reload_does_not_drop_a_concurrent_chat(tmp_path):
         return [m["text"] for m in gus.history]
 
     assert asyncio.run(run()) == ["in flight", "re: in flight"]
+
+
+def test_recovery_after_a_store_blip_does_not_make_gus_groggy(tmp_path):
+    """Third review NEW-4: a heartbeat blip + retry reported COLD_WAKE and reset
+    the wake clock, putting an awake Gus into GROGGY."""
+    from spritesoul import FakeRedis
+
+    cfg = _cfg(tmp_path, heartbeat_s=0.0, groggy_s=45.0)
+    store = FlakyStore(FakeRedis())
+    clock = [1_000_000.0]
+
+    async def run():
+        gus = GusState(cfg, clock=lambda: clock[0], memory=Memory(cfg, store=store))
+        await gus.startup()
+        await gus.chat("hello")  # history exists, so a retry finds COLD_WAKE
+        clock[0] += 120  # long past the startup GROGGY window
+        assert gus.build_state()["mood"] != "GROGGY"
+        store.down = True
+        await gus.maintain_memory()  # heartbeat fails -> degraded
+        store.down = False
+        await gus.maintain_memory()  # retry -> COLD_WAKE
+        state = gus.build_state()
+        assert state["degraded"] is False
+        assert state["mood"] != "GROGGY"
+
+    asyncio.run(run())

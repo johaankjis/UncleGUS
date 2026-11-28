@@ -122,6 +122,15 @@ def _run_sweep(tmp_path, name, build, k_range, expected_records,
                 name, k, state["home"], store, state["clock"],
                 state["tracked"], state["cap"], expected_records,
                 expected_new_detections, results, state.get("critical"))
+            # (iii-strict): events that were NEVER confirmed in the store must
+            # be present by id or as a copy -- "below the held window" is no
+            # excuse for them (they were recorded on a rolled-back body).
+            he = hash_events(store)
+            present = {v["id"] for v in he.values()} | {
+                v["data"].get("origin_id") for v in he.values()}
+            for ev in state.get("must_keep", []):
+                assert ev.id in present, (
+                    f"{name} k={k}: unconfirmed event seq={ev.seq} lost")
         except AssertionError:
             raise
         except Exception as e:  # (vi): nothing may ever escape
@@ -308,6 +317,33 @@ def scenario_store_blip_during_record(root, k):
                 cap=1000, critical=None)
 
 
+def scenario_degraded_records_behind_pruned_store(root, k):
+    """Third review NEW-2: cap=5, checkpoint at seq 2, store runs on to 10 and
+    prunes to [6..10]; restore, boot DEGRADED, record 5 events (seqs 3..7,
+    partly BELOW the held window); retry() is the critical phase."""
+    clock = SteadyClock()
+    home = root / "home"
+    store = SeqWatchStore()
+    cap = 5
+    soul = Soul(name="gus", local_dir=home, store=store, clock=clock, event_cap=cap)
+    soul.reconcile()
+    tracked = [soul.record("e", {"i": i}) for i in range(2)]
+    snap = root / "cp"
+    shutil.copytree(home, snap)
+    tracked += [soul.record("e", {"i": i}) for i in range(2, 10)]
+    Soul(name="gus", local_dir=home, store=store, clock=clock, event_cap=cap).reconcile()
+    shutil.rmtree(home)
+    shutil.copytree(snap, home)
+    store.fail_after = store.calls              # store down at boot
+    s = Soul(name="gus", local_dir=home, store=store, clock=clock, event_cap=cap)
+    assert s.reconcile().kind == "DEGRADED"
+    store.clear_failures()
+    degraded = [s.record("deg", {"i": i}) for i in range(5)]
+    store.fail_after = store.calls + k           # retry() is critical
+    return dict(home=home, store=store, clock=clock, tracked=tracked + degraded,
+                cap=cap, critical=s.retry(), must_keep=degraded)
+
+
 # -- the sweep -----------------------------------------------------------------
 
 
@@ -353,3 +389,8 @@ def test_sweep_store_blip_during_record(tmp_path):
         return state
 
     _run_sweep(tmp_path, "record-blip", build, range(4), 0, 0)
+
+
+def test_sweep_degraded_records_behind_pruned_store(tmp_path):
+    _run_sweep(tmp_path, "deg-behind-pruned",
+               scenario_degraded_records_behind_pruned_store, range(30), 1, 1)

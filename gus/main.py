@@ -106,7 +106,7 @@ class GusState:
         """Reconcile body (local journal) against soul (external memory) before serving."""
         result = await asyncio.to_thread(self.memory.reconcile)
         self._last_beat = self.clock()
-        await self._after_reconcile(result)
+        await self._after_reconcile(result, startup=True)
         await self._load_history()
 
     async def _load_history(self) -> None:
@@ -121,9 +121,11 @@ class GusState:
             self.history.clear()
             self.history.extend(remembered)
 
-    async def _after_reconcile(self, result) -> None:
+    async def _after_reconcile(self, result, *, startup: bool = False) -> None:
         now = self.clock()
-        if result.kind == "COLD_WAKE" and result.asleep_for is not None:
+        # Only a process start is a wake: a retry after a store blip finds
+        # COLD_WAKE too, but Gus was awake all along (no GROGGY).
+        if startup and result.kind == "COLD_WAKE" and result.asleep_for is not None:
             self.engine.observe_wake(now, "cold", slept_s=round(float(result.asleep_for), 1))
         if not self.memory.is_new_rollback(result):
             return

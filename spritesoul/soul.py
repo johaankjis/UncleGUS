@@ -41,7 +41,9 @@ from .events import (
     dumps_event,
     parse_event,
     read_journal,
+    read_synced_file,
     write_seq_file,
+    write_synced_file,
 )
 from .store import SoulUnavailable
 
@@ -126,6 +128,9 @@ class Soul:
         # end of every successful reconcile).
         self._needs_reconcile = True
         self._events = []  # valid local journal events, ascending
+        # Sync watermark (see events.write_synced_file). None = unknown
+        # (pre-watermark directory): every local event counts as confirmed.
+        self._synced = None
         self._seen_soul_seq = None
         self._seen_seq_val = None
         self._reload()
@@ -178,8 +183,12 @@ class Soul:
         self._append_local(ev)
         if self.degraded or self._needs_reconcile:
             return ev  # local only; the next successful reconcile pushes it
+        prev_seq = self._events[-2].seq if len(self._events) >= 2 else 0
         try:
-            if not self._mirror_event(ev):
+            if self._mirror_event(ev):
+                if self._synced is not None and self._synced >= prev_seq:
+                    self._set_synced(ev.seq)
+            else:
                 # A different event lives at this seq in the store: the
                 # timelines forked. Never SET seq here (it would regress).
                 # Degrade too, so callers that retry while `degraded`
@@ -314,7 +323,9 @@ class Soul:
             if events[i].kind == RD_KIND:
                 rd_index = i
                 break
-        if rd_index is not None:
+        if rd_index is not None and N is not None:
+            # (an empty/wiped store can't hold a half-handled rollback:
+            #  handling only starts against a non-empty store -> RESYNC)
             rd = events[rd_index]
             R = rd.data.get("restore_id") or ""
             if R:
@@ -390,7 +401,9 @@ class Soul:
             # A hole inside the window is a seq the machine's own timeline
             # never had stored (fork originals above the store's old max),
             # so we must walk down instead of assuming common history.
-            if se is None and min_held is not None and cmp >= min_held:
+            if se is None and (
+                (min_held is not None and cmp >= min_held) or not self._confirmed(cmp)
+            ):
                 cands = [e.seq for e in reversed(events) if e.seq < cmp]
                 C, matched = self._walk(cands, local_by_seq, min_held)
             else:
@@ -584,9 +597,9 @@ class Soul:
                 continue
             se = parse_event(raw)
             if se is None:
-                if min_held is None or s < min_held:
-                    return s, True  # pruned below the store's window
-                continue  # a hole: never stored here; keep walking down
+                if (min_held is None or s < min_held) and self._confirmed(s):
+                    return s, True  # confirmed once, pruned below the window
+                continue  # never stored on this timeline: keep walking down
             if se.id == le.id:
                 return s, True
         return 0, False
@@ -673,22 +686,33 @@ class Soul:
         seqs = {s for s in (_safe_int(k) for k in keys) if s is not None}
         hash_max = max(seqs) if seqs else None
         min_held = min(seqs) if seqs else None
-        last_diverged_rd = -1
         copied_ids = set()
-        for i, e in enumerate(self._events):
+        for e in self._events:
             data = e.data if isinstance(e.data, dict) else {}
-            if e.kind == RD_KIND and data.get("diverged"):
-                last_diverged_rd = i
             if data.get("origin_id"):
                 copied_ids.add(data["origin_id"])
+        # For each event, the smallest lost_from of any LATER diverged
+        # rollback: an event at or above it, before that rd, sat on the
+        # abandoned branch of that fork. Events below it are common history.
+        fork_floor = [None] * len(self._events)
+        floor = None
+        for i in range(len(self._events) - 1, -1, -1):
+            fork_floor[i] = floor
+            e = self._events[i]
+            data = e.data if isinstance(e.data, dict) else {}
+            if e.kind == RD_KIND and data.get("diverged"):
+                lf = _safe_int(data.get("lost_from"))
+                if lf is not None:
+                    floor = lf if floor is None else min(floor, lf)
         missing = []
         for i, e in enumerate(self._events):
             if e.seq in seqs:
                 continue  # write-once: never try to touch an occupied seq
             if min_held is not None and e.seq < min_held:
-                continue  # pruned: never resurrect
-            if i < last_diverged_rd or e.id in copied_ids:
-                continue  # abandoned fork timeline, preserved via its copies
+                continue  # below the held window: never resurrect (an
+                #           unconfirmed one there was copied as divergent)
+            if e.id in copied_ids or (fork_floor[i] is not None and e.seq >= fork_floor[i]):
+                continue  # abandoned fork branch, preserved via its copies
             missing.append(e)
         head = self._events[-1].seq if self._events else 0
         seq_int = _safe_int(self._seen_seq_val)
@@ -714,7 +738,10 @@ class Soul:
                 self._store([
                     ["HDEL", self._k("events"), *[str(s) for s in prune]]
                 ])
-        # The end of every successful reconcile: the timelines are in sync.
+        # The end of every successful reconcile: the timelines are in sync,
+        # so everything local is confirmed (or represented by copies).
+        if self._events:
+            self._set_synced(self._events[-1].seq)
         self._needs_reconcile = False
         self._revive()
 
@@ -731,6 +758,14 @@ class Soul:
         fork instead). Raises SoulUnavailable on a store failure, after
         which the event may or may not be stored -- _finish re-checks.
         """
+        if ev.seq > 1:
+            cur0, held = self._store([["GET", self._k("seq")], ["HLEN", self._k("events")]])
+            if cur0 is None and not held:
+                # The store forgot everything (flushed/wiped) since we last
+                # synced. Writing just this event would make the store look
+                # pruned below it and strand our earlier history: report it
+                # like a collision so the caller reconciles (RESYNC).
+                return False
         created, cur = self._store([
             ["HSETNX", self._k("events"), str(ev.seq), dumps_event(ev)],
             ["GET", self._k("seq")],
@@ -751,12 +786,32 @@ class Soul:
             self._store([["SET", self._k("seq"), str(value)]])
 
     def _append_local(self, ev: Event) -> None:
+        if not self._events and self._synced is None:
+            # A brand-new history: start the watermark at 0, before the first
+            # event is durable, so a missing file always means "legacy".
+            self._set_synced(0)
         append_journal(self.local_dir, ev)
         write_seq_file(self.local_dir, ev.seq)
         self._events.append(ev)
 
     def _reload(self) -> None:
         self._events = read_journal(self.local_dir)
+        self._synced = read_synced_file(self.local_dir)
+
+    def _confirmed(self, seq) -> bool:
+        """Was the local event at `seq` ever confirmed in the store?
+
+        A seq the store no longer holds is pruned COMMON history only if it
+        was confirmed; otherwise it was recorded locally (degraded, on a
+        rolled-back body) and never reached the store, even though it may sit
+        below the store's held window. Treating it as pruned would drop it."""
+        return self._synced is None or seq <= self._synced
+
+    def _set_synced(self, seq: int) -> None:
+        if self._synced is not None and seq == self._synced:
+            return
+        write_synced_file(self.local_dir, seq)
+        self._synced = int(seq)
 
     def _store(self, cmds):
         return self.store.pipeline(cmds)

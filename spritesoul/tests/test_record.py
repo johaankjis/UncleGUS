@@ -75,7 +75,8 @@ def test_record_partial_hsetnx_effective_max(tmp_path):
     soul.reconcile()
     soul.record("a", {})
     store = soul.store
-    store.fail_after = store.calls + 1  # HSETNX applies, SET seq fails
+    # record(seq 2) runs: GET seq, HLEN (wiped-store guard), HSETNX, GET seq, SET seq
+    store.fail_after = store.calls + 4  # HSETNX applies, SET seq fails
     soul.record("b", {})
     store.clear_failures()
     assert store.execute(["GET", "soul:gus:seq"]) == "1"  # stale key
