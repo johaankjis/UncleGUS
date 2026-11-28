@@ -261,6 +261,7 @@ export function appendChatMessage(refs, msg, { announce = false } = {}) {
   if (announce && normalized.role === 'gus' && refs.srAnnouncer) {
     refs.srAnnouncer.textContent = `Uncle Gus (${normalized.mood}, ${normalized.source}): ${normalized.text}`;
   }
+  return element;
 }
 
 function scrollToBottom(container) {

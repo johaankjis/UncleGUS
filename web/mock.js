@@ -195,7 +195,7 @@ export function createMockAdapter({
         : Math.max(2.0, preset.baseVitals.cpu_pct + waveA)
     );
     const mem_pct = round1(preset.baseVitals.mem_pct + waveB * 0.5);
-    const uptime_s = round1((now.getTime() - bootTime.getTime()) / 1000);
+    const uptime_s = Math.round(Math.max(0, (now.getTime() - bootTime.getTime()) / 1000) * 10) / 10;
 
     return {
       mood,

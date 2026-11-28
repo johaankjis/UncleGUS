@@ -36,6 +36,9 @@ export function formatApiErrorDetail(body, fallbackMessage = 'Request failed') {
 /**
  * Create a real HTTP API adapter talking to `api/*`.
  */
+// Must exceed the backend's GUS_LLM_TIMEOUT (default 30s) so a slow LLM reply is not aborted.
+export const CHAT_TIMEOUT_MS = 35000;
+
 export function createHttpAdapter({
   baseUrl = '',
   fetchFn = (...args) => globalThis.fetch(...args),
@@ -43,10 +46,10 @@ export function createHttpAdapter({
 } = {}) {
   const prefix = baseUrl ? baseUrl.replace(/\/+$/, '') + '/' : '';
 
-  async function requestJson(relativePath, options = {}) {
+  async function requestJson(relativePath, options = {}, requestTimeoutMs = timeoutMs) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller && timeoutMs > 0
-      ? setTimeout(() => controller.abort(), timeoutMs)
+    const timer = controller && requestTimeoutMs > 0
+      ? setTimeout(() => controller.abort(), requestTimeoutMs)
       : null;
 
     try {
@@ -107,7 +110,7 @@ export function createHttpAdapter({
       return requestJson('api/chat', {
         method: 'POST',
         body: JSON.stringify(payload),
-      });
+      }, CHAT_TIMEOUT_MS);
     },
 
     async getHealth() {

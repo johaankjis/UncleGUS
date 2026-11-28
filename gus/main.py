@@ -84,6 +84,8 @@ class GusState:
         self.history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LIMIT)
         self.speech: str | None = None
         self.last_chat_at: float | None = None
+        # One conversation at a time: keeps history, speech and last_chat_at in order.
+        self._chat_lock = asyncio.Lock()
 
     # -- sensor ------------------------------------------------------------
 
@@ -133,6 +135,10 @@ class GusState:
     # -- chat ----------------------------------------------------------------
 
     async def chat(self, message: str) -> dict[str, Any]:
+        async with self._chat_lock:
+            return await self._chat(message)
+
+    async def _chat(self, message: str) -> dict[str, Any]:
         now = self.clock()
         # Any chat clears DROWSY immediately; the returned state reflects it.
         self.engine.note_chat(now)

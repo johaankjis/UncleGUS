@@ -145,6 +145,10 @@ export function startApp() {
     }
   }
 
+  // While the backend still says DROWSY, input re-polls at most this often.
+  const WAKE_POLL_THROTTLE_MS = 5000;
+  let lastWakePollAt = 0;
+
   function recordUserInput({ triggerImmediatePoll = false } = {}) {
     const prevDecision = getPollDecision();
     lastInputAt = Date.now();
@@ -159,7 +163,10 @@ export function startApp() {
       drowsyPaused = false;
     }
 
-    if (triggerImmediatePoll || wasPausedForWake) {
+    const now = Date.now();
+    const throttled = !triggerImmediatePoll && now - lastWakePollAt < WAKE_POLL_THROTTLE_MS;
+    if ((triggerImmediatePoll || wasPausedForWake) && !throttled) {
+      lastWakePollAt = now;
       clearScheduledPoll();
       pollStateOnce();
     }
@@ -185,7 +192,7 @@ export function startApp() {
     setChatSendingState(refs, true);
 
     const nowIso = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-    appendChatMessage(refs, {
+    const pendingUserEl = appendChatMessage(refs, {
       role: 'user',
       text: validation.trimmed,
       ts: nowIso,
@@ -199,7 +206,8 @@ export function startApp() {
     const startMs = Date.now();
     try {
       const response = await api.sendChat({ message: validation.trimmed });
-      const elapsedMs = Date.now() - startMs;
+      // A slow chat is the LLM thinking, not the Sprite waking: don't dim for latency.
+      const elapsedMs = 0;
 
       const outcome = evaluateRequestOutcome({
         previousConnectionState: connectionState,
@@ -233,6 +241,10 @@ export function startApp() {
         applyIncomingState(response.state);
       }
     } catch (err) {
+      // Withdraw the optimistic bubble; the text goes back in the box for a retry.
+      if (pendingUserEl && pendingUserEl.remove) pendingUserEl.remove();
+      refs.chatInput.value = validation.trimmed;
+      updateCharCounter(refs, validation.trimmed);
       if (err && err.status === 422) {
         const msg = formatApiErrorDetail(
           err.body,
@@ -244,10 +256,6 @@ export function startApp() {
           refs,
           'Network hiccup reaching Uncle Gus on the Sprite. Your message is back in the box so you can try again.'
         );
-        // Restore input text so user doesn't lose what they typed on network error
-        refs.chatInput.value = validation.trimmed;
-        updateCharCounter(refs, validation.trimmed);
-
         const elapsedMs = Date.now() - startMs;
         const outcome = evaluateRequestOutcome({
           previousConnectionState: connectionState,
@@ -297,7 +305,8 @@ export function startApp() {
   });
 
   // Wake banner click
-  refs.wakeGusBanner.addEventListener('click', () => {
+  refs.wakeGusBanner.addEventListener('click', (e) => {
+    e.stopPropagation();
     if (api.isMock && currentMood === 'DROWSY' && typeof api.setMood === 'function') {
       api.setMood('GROGGY');
     }

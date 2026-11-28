@@ -39,6 +39,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _positive(value, default):
+    """Zero or negative (e.g. GUS_TICK_S=0 would spin the sensor loop) => default."""
+    return value if value > 0 else default
+
+
 def _default_disk_path() -> str:
     """/home/sprite if it exists, else $HOME (contract default for GUS_DISK_PATH)."""
     if os.path.isdir("/home/sprite"):
@@ -81,13 +86,13 @@ class Config:
         return cls(
             home=Path(raw_home).expanduser(),
             disk_path=raw_disk or _default_disk_path(),
-            stomach_bytes=_env_int("GUS_STOMACH_BYTES", DEFAULT_STOMACH_BYTES),
-            tick_s=_env_float("GUS_TICK_S", DEFAULT_TICK_S),
-            drowsy_after_s=_env_float("GUS_DROWSY_AFTER", DEFAULT_DROWSY_AFTER_S),
-            groggy_s=_env_float("GUS_GROGGY_S", DEFAULT_GROGGY_S),
-            wake_gap_s=_env_float("GUS_WAKE_GAP_S", DEFAULT_WAKE_GAP_S),
+            stomach_bytes=_positive(_env_int("GUS_STOMACH_BYTES", DEFAULT_STOMACH_BYTES), DEFAULT_STOMACH_BYTES),
+            tick_s=_positive(_env_float("GUS_TICK_S", DEFAULT_TICK_S), DEFAULT_TICK_S),
+            drowsy_after_s=max(0.0, _env_float("GUS_DROWSY_AFTER", DEFAULT_DROWSY_AFTER_S)),
+            groggy_s=max(0.0, _env_float("GUS_GROGGY_S", DEFAULT_GROGGY_S)),
+            wake_gap_s=max(0.0, _env_float("GUS_WAKE_GAP_S", DEFAULT_WAKE_GAP_S)),
             ollama_gateway=raw_gateway or None,
             model=os.environ.get("GUS_MODEL", "").strip() or DEFAULT_MODEL,
-            llm_timeout_s=_env_float("GUS_LLM_TIMEOUT", DEFAULT_LLM_TIMEOUT_S),
+            llm_timeout_s=_positive(_env_float("GUS_LLM_TIMEOUT", DEFAULT_LLM_TIMEOUT_S), DEFAULT_LLM_TIMEOUT_S),
             mock_connectors=os.environ.get("MOCK_CONNECTORS", "0").strip() == "1",
         )

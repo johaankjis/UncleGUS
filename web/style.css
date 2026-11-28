@@ -70,6 +70,11 @@ body.mood-shook {
   box-sizing: border-box;
 }
 
+/* The hidden attribute must beat component display rules (flex/grid). */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -620,6 +625,7 @@ body[data-connection="getting_up"] .dining-room-layout {
 }
 .avatar-stage[data-mood="HEATED"] .steam-plume {
   opacity: 1;
+  animation: riseSteam 1.4s ease-out infinite;
 }
 .avatar-stage[data-mood="HEATED"] .gus-head-group {
   animation: heatedShake 0.45s ease-in-out infinite;
@@ -688,7 +694,6 @@ body[data-connection="getting_up"] .dining-room-layout {
   background: rgba(255, 240, 230, 0.55);
   filter: blur(4px);
   opacity: 0;
-  animation: riseSteam 1.4s ease-out infinite;
 }
 .steam-left {
   left: 24%;
