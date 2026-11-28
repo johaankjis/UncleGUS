@@ -25,7 +25,8 @@ CHAT_KIND = "chat"
 def make_store(config):
     """Upstash through the Sprites gateway, or a JSON file outside GUS_HOME locally."""
     if config.memory_backend == "upstash":
-        return UpstashRedis(config.redis_gateway, timeout=config.redis_timeout_s)
+        return UpstashRedis(config.redis_gateway, timeout=config.redis_timeout_s,
+                            pipeline=config.redis_pipeline)
     config.store_file.parent.mkdir(parents=True, exist_ok=True)
     return FakeRedis(path=str(config.store_file))
 

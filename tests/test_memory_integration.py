@@ -429,3 +429,18 @@ def test_recovery_after_a_store_blip_does_not_make_gus_groggy(tmp_path):
         assert state["mood"] != "GROGGY"
 
     asyncio.run(run())
+
+
+def test_redis_pipeline_setting_reaches_the_upstash_client(tmp_path):
+    """M3A: REDIS_PIPELINE (auto|on|off) configures how UpstashRedis talks to the
+    Sprites gateway, which may not proxy /pipeline."""
+    from gus.memory import make_store
+    from spritesoul import UpstashRedis
+
+    for mode, decided in (("off", "off"), ("on", "on"), ("auto", None)):
+        cfg = _cfg(tmp_path, redis_gateway="https://gw.example/upstash", mock_connectors=False,
+                   redis_pipeline=mode)
+        store = make_store(cfg)
+        assert isinstance(store, UpstashRedis)
+        assert store.pipeline_mode == decided  # auto decides on first use, via a probe
+        store.close()
