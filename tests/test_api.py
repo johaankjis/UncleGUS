@@ -282,3 +282,17 @@ def test_chat_never_5xx_when_llm_fails(tmp_path):
         body = response.json()
         assert body["source"] == "canned"
         assert body["reply"]
+
+
+def test_state_with_real_sensors(tmp_path):
+    """The real BodySensor feeds /api/state with in-range numbers (mood not asserted)."""
+    from gus.body import BodySensor
+
+    cfg = make_config(tmp_path)
+    with make_client(cfg, sensor=BodySensor(cfg)) as client:
+        state = client.get("/api/state").json()
+    for key in ("cpu_pct", "mem_pct", "disk_pct", "pantry_pct", "stomach_pct"):
+        assert 0.0 <= state["raw"][key] <= 100.0
+    assert state["raw"]["mem_pct"] > 0.0 and state["raw"]["uptime_s"] > 0.0
+    for key in ("stomach", "temper", "heartbeat"):
+        assert 0.0 <= state["vitals"][key] <= 1.0

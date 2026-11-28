@@ -32,7 +32,20 @@ def make_config(tmp_path: Path, **overrides) -> Config:
     return Config(**values)
 
 
+class CalmSensor:
+    """Fixed, calm vitals so API tests don't depend on how busy the host is.
+
+    Real /proc parsing is covered in test_sensors.py; a loaded CI box would
+    otherwise make HEATED outrank the mood a test is asserting.
+    """
+
+    def read(self) -> dict[str, float]:
+        return {"cpu_pct": 5.0, "mem_pct": 40.0, "disk_pct": 30.0,
+                "pantry_pct": 0.0, "stomach_pct": 30.0, "uptime_s": 1234.5}
+
+
 def make_client(config: Config, **app_kwargs) -> TestClient:
+    app_kwargs.setdefault("sensor", CalmSensor())
     app = create_app(config, **app_kwargs)
     return TestClient(app)
 
