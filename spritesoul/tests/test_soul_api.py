@@ -58,13 +58,19 @@ def test_heartbeat(tmp_path):
     home, clock = tmp_path / "home", SteadyClock()
     soul = make_soul(home, clock=clock)
     soul.reconcile()
+    soul.record("a", {})
     assert soul.heartbeat() is True
     assert raw_get(soul.store, "heartbeat") is not None
     soul.store.fail_after = soul.store.calls
     assert soul.heartbeat() is False
     assert soul.degraded is True
     soul.store.clear_failures()
+    # Heartbeat succeeds again but must NOT clear degraded: only a
+    # successful reconcile()/retry() does, so callers that retry "while
+    # degraded" keep retrying until the timelines are really re-confirmed.
     assert soul.heartbeat() is True
+    assert soul.degraded is True
+    assert soul.retry().kind == "COLD_WAKE"
     assert soul.degraded is False
 
 

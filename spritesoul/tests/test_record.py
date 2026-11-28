@@ -6,7 +6,7 @@ import shutil
 
 from spritesoul import FakeRedis
 
-from helpers import SteadyClock, hash_events, make_soul
+from helpers import SteadyClock, hash_events, make_soul, raw_get
 
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
@@ -86,6 +86,27 @@ def test_record_partial_hsetnx_effective_max(tmp_path):
     assert sorted(hash_events(store)) == [1, 2]
     # the stale seq key self-heals on the next successful reconcile
     assert store.execute(["GET", "soul:gus:seq"]) == "2"
+
+
+def test_missing_seq_key_self_heals(tmp_path):
+    """Finding 7: HSETNX of event 1 applied but its `SET seq` never did
+    (torn write). The seq key is missing entirely; the old _finish only
+    self-healed a *stale* (present but behind) key, so the key stayed
+    None forever. A missing key must count as stale too."""
+    home, clock = tmp_path / "home", SteadyClock()
+    soul = make_soul(home, clock=clock)
+    soul.reconcile()
+    store = soul.store
+    store.fail_after = store.calls + 1  # HSETNX applies, the seq write fails
+    soul.record("a", {})
+    store.clear_failures()
+    assert sorted(hash_events(store)) == [1]
+    assert raw_get(store, "seq") is None      # torn write left no seq key
+
+    s2 = make_soul(home, store, clock)
+    assert s2.reconcile().kind == "COLD_WAKE"
+    assert raw_get(store, "seq") == "1"        # self-healed on reconcile
+    assert s2.reconcile().kind == "COLD_WAKE"
 
 
 def test_record_while_degraded_then_retry_recovers(tmp_path):

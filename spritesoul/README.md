@@ -25,7 +25,7 @@ store = FakeRedis(path="/tmp/ext.json")  # same, survives process restarts
 
 soul = Soul(name="gus", local_dir="/home/sprite/.gus", store=store)
 
-r = soul.reconcile()          # once at startup; never raises
+r = soul.reconcile()          # once at startup (mandatory); never raises
 if r.kind == "ROLLED_BACK":
     for ev in r.lost_events:  # exactly what the restore erased
         ...
@@ -34,6 +34,13 @@ if r.kind == "ROLLED_BACK":
 soul.record("wrote_note", {"title": "Ode to Gravy"})
 soul.lessons()                # survives every rollback
 ```
+
+`reconcile()` at startup is mandatory: until the first successful
+reconcile (or `retry()`), `record()` writes **locally only**. The same
+holds while degraded. That is the point: mirroring events from an
+unconfirmed timeline could silently collide with the erased history the
+store still holds (HSETNX no-ops) and mask the rollback. Once reconcile
+confirms the timelines, records flow to the store again.
 
 Store keys (prefix `soul:<name>:`): `seq`, `events` (HASH, write-once per
 seq), `heartbeat`, `boot`, `lessons`, `restores`, `restore_ids`. The
@@ -56,16 +63,24 @@ seq), `heartbeat`, `boot`, `lessons`, `restores`, `restore_ids`. The
 1. **local:** a `rollback_detected` event (seq = max(local, store)+1) carrying
    `{restore_id, lost_from, lost_to, lost_count, lost_kinds, diverged}` —
    this line is the durable memo of the deterministic `restore_id`.
-2. **store:** the same event, `HSETNX` + `SET seq`.
+2. **store:** the same event, `HSETNX`, then the seq key advanced
+   monotonically (never backwards).
 3. **store:** one `restores` record — appended only after scanning the list
    confirms it is not there yet, so a torn `RPUSH`/`SADD` pipeline can never
    duplicate it; `new_detection=True` only on that first completion.
-4. divergent local events are re-recorded under fresh seqs (nothing dropped).
-5. boot + heartbeat updated, events pruned to `event_cap`.
+4. divergent local events are re-recorded under fresh seqs (nothing
+   dropped). A copy left local by a crash is *ensured* into the store
+   (HSETNX + id compare), never assumed to be there.
+5. boot + heartbeat updated; every local event the store is missing —
+   a hole at **any** seq, not just above the store's max — is pushed
+   (write-once), then events are pruned to `event_cap`.
 
 Any interrupted reconcile resumes from the `rollback_detected` event and
 reproduces the same `restore_id`, so a rollback is reported **exactly once**
-no matter where it crashed.
+no matter where it crashed. A rollback that newer store history has already
+superseded (the store moved past its marker — including a marker pruned by
+`event_cap`) is never resumed: that is how a *second* rollback of the same
+body gets detected instead of swallowing the old one forever.
 
 ## Guarantees
 
@@ -85,7 +100,16 @@ no matter where it crashed.
 6. **Torn writes tolerated** — a corrupt last journal line, or a `seq` file
    disagreeing with the journal, never crashes: the last valid event wins.
 7. **Degraded mode** — store failures never raise to callers; the journal
-   keeps recording; `retry()`/next reconcile resyncs everything missed.
+   keeps recording (locally only); `retry()`/next reconcile resyncs
+   everything missed. `degraded` stays `True` until a *successful*
+   `reconcile()`/`retry()`: reads (`lessons`, `recent`, `restores`) and
+   write-behinds (`heartbeat`, `add_lesson`) never clear it, so a caller
+   that retries "while degraded" keeps retrying until the timelines are
+   really re-confirmed.
+8. **Monotonic store seq key** — the `seq` key only ever moves forward
+   (a colliding `HSETNX` never touches it), self-heals when a torn write
+   leaves it missing or behind, and always equals the highest stored seq
+   after a successful reconcile.
 
 ## Local testing
 

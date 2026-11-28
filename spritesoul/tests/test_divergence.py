@@ -84,7 +84,7 @@ def test_fork_local_ahead_of_store(tmp_path):
 def test_fork_crash_windows_at_every_command_index(tmp_path):
     """Break the store at every command of DIVERGED rollback handling
     (including mid-copy re-recording); recovery completes every copy."""
-    for k in range(22):
+    for k in range(26):
         root = tmp_path / f"k{k}"
         root.mkdir()
         home, store, forked, clock = scenario_rollback(root, fork=True)
@@ -101,6 +101,59 @@ def test_fork_crash_windows_at_every_command_index(tmp_path):
         trues = sum(1 for r in (r1, r2) if r.new_detection)
         assert trues <= 1
         assert_recovered(home, store, clock, forked)
+
+
+def test_fork_copy_crash_keeps_every_copy(tmp_path):
+    """Finding 2: a crash between a divergent copy's LOCAL write and its
+    STORE write must not lose that copy from the store. With 3 forked
+    originals and the store broken at EVERY command index of the handling,
+    every original must end up with exactly one copy: the old loop saw
+    the existing local copy and `continue`d without storing it, so at one
+    crash index the store ended with 2 copies instead of 3 (the first
+    copy's seq then sat below the hash max and _finish skipped it)."""
+    import shutil
+    for k in range(30):
+        root = tmp_path / f"k{k}"
+        root.mkdir()
+        clock = SteadyClock()
+        home = root / "home"
+        soul = make_soul(home, clock=clock)
+        soul.reconcile()
+        for i in range(3):
+            soul.record("note", {"i": i})
+        shutil.copytree(home, root / "cp")
+        store = soul.store
+        soul.record("invite", {"to": "lisa"})
+        soul.record("invite", {"to": "bob"})
+        store.fail_after = store.calls        # degrade the store
+        shutil.rmtree(home)
+        shutil.copytree(root / "cp", home)
+        s = make_soul(home, store, clock)
+        originals = [s.record("forked", {"n": i}) for i in range(3)]
+        store.clear_failures()
+
+        base = store.calls
+        store.fail_after = base + k           # crash at command index k
+        s1 = Soul(name="gus", local_dir=home, store=store, clock=clock)
+        r1 = s1.reconcile()
+        assert r1.kind in ("ROLLED_BACK", "DEGRADED"), r1.kind
+        store.clear_failures()
+
+        s2 = Soul(name="gus", local_dir=home, store=store, clock=clock)
+        r2 = s2.reconcile()
+        assert r2.kind != "DEGRADED", r2.error
+        he = hash_events(store)
+        copies = [v for v in he.values() if v["data"].get("origin_id")]
+        assert {c["data"]["origin_id"] for c in copies} == \
+            {e.id for e in originals}          # every original copied
+        assert len(copies) == 3                # exactly one copy each
+        assert he[4]["data"] == {"to": "lisa"}  # write-once intact
+        assert he[5]["data"] == {"to": "bob"}
+        # fully healed: the next boot is a boring cold wake
+        s3 = Soul(name="gus", local_dir=home, store=store, clock=clock)
+        assert s3.reconcile().kind == "COLD_WAKE"
+        assert max(hash_events(store)) == s3.seq
+        assert len(s3.restores()) == 1
 
 
 def test_fork_resume_completes_missing_copies(tmp_path):
