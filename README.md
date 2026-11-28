@@ -57,3 +57,39 @@ UI without a backend: serve `web/` statically and open `index.html?mock=1`.
 .venv/bin/python -m pytest -q     # backend
 node --test web/tests/            # frontend logic
 ```
+
+## Memory that survives rollback (M2)
+
+Gus keeps a seq-numbered journal on his disk (`GUS_HOME/journal.jsonl`) **and** in external memory, via the
+reusable [`spritesoul`](spritesoul/README.md) library. On every boot he reconciles the two: if his disk is
+behind his memory, someone restored a checkpoint, and he knows exactly which events were erased. He gets
+SHOOK, names what was lost, writes himself a lesson, and still remembers the erased conversations.
+
+External memory backend:
+
+* **Local (default, no credentials):** a JSON file next to, never inside, `GUS_HOME`
+  (`~/.gus-external-memory.json`). Restoring `GUS_HOME` doesn't touch it.
+* **On a Sprite:** set `REDIS_GATEWAY` to the Upstash connector's Sprites gateway URL (and `MOCK_CONNECTORS=0`).
+
+If external memory is unreachable, Gus runs **degraded**: he keeps chatting, journals locally, says he
+can't quite remember, and resyncs automatically when the store comes back.
+
+**Reproduce a rollback locally (simulated):**
+
+```bash
+scripts/demo_local_rollback.sh       # boot, chat, checkpoint, chat, restore, reboot, reboot
+```
+
+or by hand against a running Gus:
+
+```bash
+scripts/sim_rollback.sh checkpoint   # copy GUS_HOME aside        (~ sprite checkpoint create)
+#   ... chat with Gus ...
+#   stop Gus
+scripts/sim_rollback.sh restore      # put the old disk back       (~ sprite restore <id>)
+#   start Gus: he is SHOOK and the memory panel lists what was erased
+```
+
+> **Simulated vs real.** The local demo copies a directory; it validates reconciliation logic, not Fly
+> infrastructure. The real check is `sprite checkpoint create` / `sprite restore` on a Sprite with
+> `REDIS_GATEWAY` pointing at Upstash (see `docs/10_SPRITES_OPS.md`), which has not been run yet.

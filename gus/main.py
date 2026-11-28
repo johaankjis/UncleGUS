@@ -30,6 +30,7 @@ from pydantic import BaseModel, field_validator
 from .body import BodySensor, MoodEngine, activity_for
 from .brain import Brain
 from .config import Config
+from .memory import Memory, describe_loss, fallback_lesson
 
 logger = logging.getLogger("gus.main")
 
@@ -67,12 +68,16 @@ class GusState:
         brain: Brain | None = None,
         clock=None,
         sensor: BodySensor | None = None,
+        memory: Memory | None = None,
     ) -> None:
         self.config = config
         self.clock = clock or time.time
         self.sensor = sensor or BodySensor(config)
         self.brain = brain or Brain(config)
         self.engine = MoodEngine(config, self.clock())
+        self.memory = memory if memory is not None else Memory(config, clock=self.clock)
+        self._background: set[asyncio.Task] = set()
+        self._last_beat = 0.0
         self.vitals: dict[str, float] = {
             "cpu_pct": 0.0,
             "mem_pct": 0.0,
@@ -94,6 +99,73 @@ class GusState:
         now = self.clock()
         self.vitals = self.sensor.read()
         self.engine.update(now, self.vitals["cpu_pct"], self.vitals["stomach_pct"])
+
+    # -- memory (spritesoul) ---------------------------------------------------
+
+    async def startup(self) -> None:
+        """Reconcile body (local journal) against soul (external memory) before serving."""
+        result = await asyncio.to_thread(self.memory.reconcile)
+        self._last_beat = self.clock()
+        await self._after_reconcile(result)
+        self._load_history()
+
+    def _load_history(self) -> None:
+        try:
+            remembered = self.memory.chat_history(HISTORY_LIMIT)
+        except Exception:  # noqa: BLE001 - history is cosmetic; never block startup
+            logger.exception("could not load chat history from memory")
+            return
+        self.history.clear()
+        self.history.extend(remembered)
+
+    async def _after_reconcile(self, result) -> None:
+        now = self.clock()
+        if result.kind == "COLD_WAKE" and result.asleep_for is not None:
+            self.engine.observe_wake(now, "cold", slept_s=round(float(result.asleep_for), 1))
+        if not self.memory.is_new_rollback(result):
+            return
+        lost = self.memory.rollback["lost"]
+        reason = f"Somebody rewound my evening. I lost {describe_loss(lost)}. I remember."
+        self.engine.enter_shook(now, self.config.shook_s, reason)
+        self.speech = None  # speak the SHOOK line until the next reply
+        task = asyncio.create_task(self._learn_from_rollback(lost))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _learn_from_rollback(self, lost: list[dict[str, Any]]) -> None:
+        """One lesson per detected rollback (reconcile reports each rollback once)."""
+        try:
+            labels = [item["label"] for item in lost]
+            lesson = await self.brain.lesson_from_loss(labels)
+            if not lesson:
+                seqs = [item["seq"] for item in lost] or [None]
+                lesson = fallback_lesson(lost, min(seqs, default=None), max(seqs, default=None))
+            await asyncio.to_thread(self.memory.add_lesson, lesson)
+        except Exception:  # noqa: BLE001
+            logger.exception("could not store rollback lesson")
+
+    async def maintain_memory(self) -> None:
+        """Heartbeat every GUS_HEARTBEAT_S; while degraded, retry the store instead."""
+        now = self.clock()
+        if now - self._last_beat < self.config.heartbeat_s:
+            return
+        self._last_beat = now
+        if self.memory.degraded:
+            was_empty = not self.history
+            result = await asyncio.to_thread(self.memory.reconcile, retry=True)
+            if result.kind != "DEGRADED":
+                logger.info("memory back: %s", result.kind)
+                await self._after_reconcile(result)
+                if was_empty:
+                    self._load_history()
+        else:
+            await asyncio.to_thread(self.memory.heartbeat)
+
+    def memory_context(self) -> dict[str, Any]:
+        return {
+            "lessons": list(self.memory.lessons_cache),
+            "lost": [item["label"] for item in self.memory.rollback.get("lost", [])],
+        }
 
     # -- state snapshot ------------------------------------------------------
 
@@ -123,13 +195,25 @@ class GusState:
             "last_wake": dict(self.engine.last_wake),
             "last_chat_at": iso_utc(self.last_chat_at) if self.last_chat_at is not None else None,
             "brain": {"mode": self.brain.mode, "model": self.brain.model_name},
-            "seq": 0,
-            "rollback": {"detected": False, "detected_at": None, "lost": []},
+            "seq": self.memory.seq,
+            "rollback": self._rollback_view(now),
             "plan": {"guests": []},
-            "lessons": [],
-            "degraded": False,
+            "lessons": list(self.memory.lessons_cache),
+            "degraded": self.memory.degraded,
+            "memory": self.memory.info(),
             "family": [],
             "server_time": iso_utc(now),
+        }
+
+    def _rollback_view(self, now: float) -> dict[str, Any]:
+        rb = self.memory.rollback
+        return {
+            "detected": bool(rb.get("detected")),
+            "active": self.engine.is_shook(now),
+            "detected_at": rb.get("detected_at"),
+            "lost": list(rb.get("lost", [])),
+            "restore_id": rb.get("restore_id"),
+            "diverged": bool(rb.get("diverged", False)),
         }
 
     # -- chat ----------------------------------------------------------------
@@ -145,7 +229,12 @@ class GusState:
         mood, _reason = self.engine.current(now)
 
         prompt_history = list(self.history)[-PROMPT_HISTORY_TURNS:]
-        reply, source = await self.brain.reply(message, mood, self.vitals, prompt_history)
+        reply, source = await self.brain.reply(
+            message, mood, self.vitals, prompt_history, memory=self.memory_context()
+        )
+        self.engine.note_reply()
+        # Local journal first, then external memory (spritesoul enforces the order).
+        await asyncio.to_thread(self.memory.record_chat, message, reply, mood, source)
 
         self.history.append(
             {"role": "user", "text": message, "ts": iso_utc(now), "mood": mood, "source": None}
@@ -180,6 +269,10 @@ async def _sensor_loop(gus: GusState) -> None:
             gus.tick()
         except Exception:  # noqa: BLE001 - the loop must survive sensor failures
             logger.exception("sensor tick failed")
+        try:
+            await gus.maintain_memory()
+        except Exception:  # noqa: BLE001 - memory trouble must not stop the body
+            logger.exception("memory maintenance failed")
 
 
 def default_web_dir() -> Path:
@@ -194,12 +287,14 @@ def create_app(
     clock=None,
     sensor: BodySensor | None = None,
     web_dir: Path | str | None = None,
+    memory: Memory | None = None,
 ) -> FastAPI:
     cfg = config or Config.from_env()
-    gus = GusState(cfg, brain=brain, clock=clock, sensor=sensor)
+    gus = GusState(cfg, brain=brain, clock=clock, sensor=sensor, memory=memory)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        await gus.startup()  # reconcile body vs soul before serving traffic
         gus.tick()  # first reading before serving traffic
         task = asyncio.create_task(_sensor_loop(gus))
         yield

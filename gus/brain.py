@@ -130,20 +130,28 @@ class Brain:
         body: dict[str, float],
         history: Sequence[dict[str, Any]],
         user_message: str,
+        memory: dict[str, Any] | None = None,
     ) -> list[dict[str, str]]:
-        """System prompt (persona + mood + body numbers + rules) + last 8 turns + user msg."""
-        system = "\n\n".join(
-            [
-                PERSONA,
-                f"MOOD: {mood}. {MOOD_MODIFIERS[mood]}",
-                (
-                    f"BODY: stomach {body.get('stomach_pct', 0.0):.0f}%, "
-                    f"temper {body.get('cpu_pct', 0.0):.0f}%, "
-                    f"heartbeat {body.get('mem_pct', 0.0):.0f}%"
-                ),
-                RULES,
-            ]
-        )
+        """System prompt (persona + mood + body + lessons + rollback + rules) + last 8 turns + user msg."""
+        blocks = [
+            PERSONA,
+            f"MOOD: {mood}. {MOOD_MODIFIERS[mood]}",
+            (
+                f"BODY: stomach {body.get('stomach_pct', 0.0):.0f}%, "
+                f"temper {body.get('cpu_pct', 0.0):.0f}%, "
+                f"heartbeat {body.get('mem_pct', 0.0):.0f}%"
+            ),
+        ]
+        memory = memory or {}
+        lessons = [str(x) for x in memory.get("lessons") or []][:10]
+        if lessons:
+            blocks.append("LESSONS (survive rollbacks):\n" + "\n".join(f"  - {x}" for x in lessons))
+        lost = [str(x) for x in memory.get("lost") or []][:20]
+        if mood == "SHOOK" and lost:
+            blocks.append("ROLLBACK: these were erased from your disk, but you remember them:\n"
+                          + "\n".join(f"  - {x}" for x in lost))
+        blocks.append(RULES)
+        system = "\n\n".join(blocks)
         messages: list[dict[str, str]] = [{"role": "system", "content": system}]
         for entry in list(history)[-8:]:
             role = "user" if entry["role"] == "user" else "assistant"
@@ -168,12 +176,13 @@ class Brain:
         mood: str,
         body: dict[str, float],
         history: Sequence[dict[str, Any]],
+        memory: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         """Return (text, source) where source is 'llm' or 'canned'. Never raises."""
         if self.mode != "llm":
             return self.canned(mood), "canned"
         try:
-            messages = self.build_messages(mood, body, history, user_message)
+            messages = self.build_messages(mood, body, history, user_message, memory)
             text = await self._chat_llm(messages)
         except Exception as exc:  # noqa: BLE001 - any LLM failure means canned
             logger.warning("LLM call failed (%s); falling back to canned", exc)
@@ -181,6 +190,30 @@ class Brain:
         if not text:
             return self.canned(mood), "canned"
         return text, "llm"
+
+    async def lesson_from_loss(self, lost_labels: Sequence[str]) -> str | None:
+        """Ask the LLM for one short lesson (<= 20 words) about events lost to a rollback.
+        None when the LLM is off or fails; the caller then uses a deterministic lesson."""
+        if self.mode != "llm" or not lost_labels:
+            return None
+        messages = [
+            {"role": "system", "content": PERSONA},
+            {"role": "user", "content": (
+                "These events happened right before you were restored to an older checkpoint:\n"
+                + "\n".join(f"- {x}" for x in list(lost_labels)[:20])
+                + "\nWrite one short lesson (max 20 words) about what to avoid or remember. "
+                "Reply with the lesson only."
+            )},
+        ]
+        try:
+            text = await self._chat_llm(messages)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("lesson LLM call failed (%s)", exc)
+            return None
+        if not text:
+            return None
+        words = text.strip().strip('"').split()
+        return " ".join(words[:25]) or None
 
     async def _chat_llm(self, messages: list[dict[str, str]]) -> str | None:
         url = f"{self.config.ollama_gateway.rstrip('/')}/api/chat"

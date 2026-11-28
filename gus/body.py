@@ -6,10 +6,9 @@ into feelings. No AI here, just reads and if statements.
 
 The mood engine is pure: it takes numbers plus an explicit `now` (epoch
 seconds) and can be unit tested without real sleeps or a real /proc.
-Mood priority, first match wins (SHOOK is reserved for M2 rollback detection
-and is never produced here):
+Mood priority, first match wins:
 
-    1 SHOOK   (M2 only)
+    1 SHOOK   rollback detected (M2); until Gus answers 2 messages or GUS_SHOOK_S
     2 GROGGY  process start, or tick gap > GUS_WAKE_GAP_S; lasts GUS_GROGGY_S
     3 HEATED  cpu_pct >= 85 for 3 consecutive ticks; leaves < 60 for 3 ticks
     4 STUFFED stomach_pct >= 80; leaves < 70
@@ -30,7 +29,8 @@ STUFFED = "STUFFED"
 HEATED = "HEATED"
 DROWSY = "DROWSY"
 GROGGY = "GROGGY"
-SHOOK = "SHOOK"  # reserved for M2 rollback detection; never produced in M1
+SHOOK = "SHOOK"  # rollback detected (M2)
+SHOOK_REPLIES = 2  # "until user replies twice" (docs/04_BODY_SENSOR.md)
 
 MOODS = (CONTENT, STUFFED, HEATED, DROWSY, GROGGY, SHOOK)
 
@@ -232,6 +232,28 @@ class MoodEngine:
         self._cool_ticks = 0
         self.cpu_pct = 0.0
         self.stomach_pct = 0.0
+        self.shook_until: float | None = None
+        self.shook_replies_left = 0
+        self.shook_reason = ""
+
+    # -- rollback (SHOOK) -----------------------------------------------------
+
+    def enter_shook(self, now: float, duration_s: float, reason: str) -> None:
+        self.shook_until = float(now) + float(duration_s)
+        self.shook_replies_left = SHOOK_REPLIES
+        self.shook_reason = reason
+
+    def note_reply(self) -> None:
+        """Gus answered a message; SHOOK ends after he has answered two."""
+        if self.shook_replies_left > 0:
+            self.shook_replies_left -= 1
+
+    def is_shook(self, now: float) -> bool:
+        return (
+            self.shook_until is not None
+            and float(now) < self.shook_until
+            and self.shook_replies_left > 0
+        )
 
     # -- wake bookkeeping ---------------------------------------------------
 
@@ -300,6 +322,8 @@ class MoodEngine:
         Used between ticks (e.g. right after a chat clears DROWSY).
         """
         now = float(now)
+        if self.is_shook(now):
+            return SHOOK, self.shook_reason or "Somebody rewound my evening. I remember."
         if now - self.wake_at < self.config.groggy_s:
             return GROGGY, "Just woke up. Who moved the pie?"
         if self.heated:

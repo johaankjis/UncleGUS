@@ -51,3 +51,28 @@ test('http adapter: network failure rejects without status', async () => {
   const api = createHttpAdapter({ fetchFn: async () => { throw new TypeError('fetch failed'); } });
   await assert.rejects(api.getState(), (err) => err.status === undefined);
 });
+
+import { mapMemory, mapStateToViewModel, normalizeChatMessage } from '../state_view.js';
+
+test('M2 memory view model: rollback alert, lessons, degraded badge', () => {
+  const lost = [{ seq: 42, kind: 'chat', label: 'You said "pie?"' }];
+  const vm = mapStateToViewModel({
+    mood: 'SHOOK', seq: 45, degraded: false, lessons: ['Keep the gravy safe.'],
+    rollback: { detected: true, detected_at: '2026-11-28T18:31:02Z', lost },
+    memory: { backend: 'local-file', boot: 'ROLLED_BACK' },
+  });
+  assert.equal(vm.memory.showAlert, true);
+  assert.deepEqual(vm.memory.lostLines, ['#42 You said "pie?"']);
+  assert.equal(vm.memory.bootText, 'Rolled back');
+  assert.equal(vm.memory.badgeState, 'rollback');
+  assert.deepEqual(vm.memory.lessons, ['Keep the gravy safe.']);
+  const deg = mapMemory({ degraded: true, seq: 3, memory: { backend: 'upstash', boot: 'DEGRADED' } });
+  assert.equal(deg.badgeState, 'degraded');
+  assert.equal(deg.backendText, 'Upstash Redis (external)');
+  assert.equal(deg.showAlert, false);
+});
+
+test('history entries erased by rollback keep a lost flag', () => {
+  assert.equal(normalizeChatMessage({ role: 'user', text: 'hi', lost: true }).lost, true);
+  assert.equal(normalizeChatMessage({ role: 'user', text: 'hi' }).lost, false);
+});

@@ -49,12 +49,20 @@ function assertValidContractState(state) {
   assert.ok(state.brain && typeof state.brain === 'object');
   assert.ok(['llm', 'canned'].includes(state.brain.mode));
 
-  // Fixed M1 placeholders
-  assert.equal(state.seq, 0);
-  assert.deepEqual(state.rollback, { detected: false, detected_at: null, lost: [] });
+  // M2 memory fields (docs/M2_CONTRACT.md, "State API additions")
+  assert.ok(Number.isInteger(state.seq) && state.seq >= 0);
+  assert.equal(typeof state.rollback.detected, 'boolean');
+  assert.equal(typeof state.rollback.active, 'boolean');
+  assert.ok(Array.isArray(state.rollback.lost));
+  for (const item of state.rollback.lost) {
+    assert.ok(Number.isInteger(item.seq) && typeof item.kind === 'string' && typeof item.label === 'string');
+  }
+  assert.equal(state.rollback.detected, state.mood === 'SHOOK');
+  assert.ok(Array.isArray(state.lessons) && state.lessons.every((x) => typeof x === 'string'));
+  assert.equal(typeof state.degraded, 'boolean');
+  assert.ok(['local-file', 'upstash'].includes(state.memory.backend));
+  // Still-reserved placeholders
   assert.deepEqual(state.plan, { guests: [] });
-  assert.deepEqual(state.lessons, []);
-  assert.equal(state.degraded, false);
   assert.deepEqual(state.family, []);
 }
 

@@ -1325,3 +1325,68 @@ body[data-connection="getting_up"] .dining-room-layout {
     padding: 0.55rem 1rem;
   }
 }
+
+/* ---------- M2: memory panel ---------- */
+.memory-card .card-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.memory-badge {
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  background: rgba(120, 180, 120, 0.18);
+  color: #cfe9c8;
+  border: 1px solid rgba(160, 210, 150, 0.45);
+}
+.memory-badge[data-state="rollback"] {
+  background: rgba(109, 40, 170, 0.28);
+  color: #f0e2ff;
+  border-color: #c49cf0;
+}
+.memory-badge[data-state="degraded"] {
+  background: rgba(200, 120, 40, 0.22);
+  color: #ffe0b8;
+  border-color: #e0a060;
+}
+.rollback-alert {
+  margin: 0.75rem 0;
+  padding: 0.75rem 0.9rem;
+  border-radius: 10px;
+  background: rgba(109, 40, 170, 0.22);
+  border: 1px solid #b98be8;
+  color: #f6ebff;
+}
+.rollback-title { display: block; font-size: 0.95rem; }
+.rollback-sub { margin: 0.3rem 0 0.4rem; font-size: 0.85rem; opacity: 0.9; }
+.rollback-lost, .lessons-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+.rollback-lost li { font-family: var(--font-mono); font-size: 0.8rem; }
+.memory-subtitle {
+  margin: 0.9rem 0 0.4rem;
+  font-size: 0.85rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  opacity: 0.8;
+}
+.lessons-list li { margin-bottom: 0.3rem; }
+.list-empty { list-style: none; margin-left: -1.1rem; opacity: 0.65; font-style: italic; }
+.chat-bubble-row.is-lost .chat-bubble {
+  border-style: dashed;
+  opacity: 0.85;
+}
+.lost-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  background: rgba(109, 40, 170, 0.35);
+  color: #f0e2ff;
+}

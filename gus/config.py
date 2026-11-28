@@ -64,6 +64,28 @@ class Config:
     model: str
     llm_timeout_s: float
     mock_connectors: bool
+    # M2: memory (spritesoul). Defaults keep M1 call sites working.
+    soul_name: str = "gus"
+    redis_gateway: str | None = None
+    redis_timeout_s: float = 5.0
+    soul_store_file: Path | None = None
+    heartbeat_s: float = 10.0
+    shook_s: float = 300.0
+
+    @property
+    def memory_backend(self) -> str:
+        """`upstash` if REDIS_GATEWAY is set and MOCK_CONNECTORS != 1, else `local-file`."""
+        if self.redis_gateway and not self.mock_connectors:
+            return "upstash"
+        return "local-file"
+
+    @property
+    def store_file(self) -> Path:
+        """Simulated external memory for local runs. Lives NEXT TO, never inside, GUS_HOME,
+        so restoring GUS_HOME (a simulated checkpoint restore) does not roll it back."""
+        if self.soul_store_file is not None:
+            return self.soul_store_file
+        return self.home.parent / f"{self.home.name}-external-memory.json"
 
     @property
     def pantry_dir(self) -> Path:
@@ -95,4 +117,11 @@ class Config:
             model=os.environ.get("GUS_MODEL", "").strip() or DEFAULT_MODEL,
             llm_timeout_s=_positive(_env_float("GUS_LLM_TIMEOUT", DEFAULT_LLM_TIMEOUT_S), DEFAULT_LLM_TIMEOUT_S),
             mock_connectors=os.environ.get("MOCK_CONNECTORS", "0").strip() == "1",
+            soul_name=os.environ.get("SOUL_NAME", "").strip() or "gus",
+            redis_gateway=os.environ.get("REDIS_GATEWAY", "").strip() or None,
+            redis_timeout_s=_positive(_env_float("REDIS_TIMEOUT", 5.0), 5.0),
+            soul_store_file=(Path(os.environ["SOUL_STORE_FILE"]).expanduser()
+                             if os.environ.get("SOUL_STORE_FILE", "").strip() else None),
+            heartbeat_s=_positive(_env_float("GUS_HEARTBEAT_S", 10.0), 10.0),
+            shook_s=max(0.0, _env_float("GUS_SHOOK_S", 300.0)),
         )

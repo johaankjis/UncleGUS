@@ -62,7 +62,7 @@ class _SlowFirstBrain:
     def __init__(self):
         self.calls = 0
 
-    async def reply(self, message, mood, body, history):
+    async def reply(self, message, mood, body, history, memory=None):
         self.calls += 1
         await asyncio.sleep(0.05 if self.calls == 1 else 0)
         return f"re: {message}", "canned"

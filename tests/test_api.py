@@ -15,7 +15,7 @@ from tests.conftest import TS_RE, make_client, make_config
 STATE_KEYS = {
     "mood", "mood_reason", "vitals", "raw", "activity", "speech",
     "awake_since", "last_wake", "last_chat_at", "brain", "seq",
-    "rollback", "plan", "lessons", "degraded", "family", "server_time",
+    "rollback", "plan", "lessons", "degraded", "memory", "family", "server_time",
 }
 CHAT_KEYS = {"reply", "source", "mood", "tool_results", "state"}
 HISTORY_MESSAGE_KEYS = {"role", "text", "ts", "mood", "source"}
@@ -59,11 +59,17 @@ def assert_state_shape(state):
     assert state["brain"]["mode"] in ("llm", "canned")
     if state["brain"]["mode"] == "canned":
         assert state["brain"]["model"] is None
-    assert state["seq"] == 0
-    assert state["rollback"] == {"detected": False, "detected_at": None, "lost": []}
+    # M2 memory fields (docs/M2_CONTRACT.md, State API additions)
+    assert isinstance(state["seq"], int) and state["seq"] >= 0
+    rb = state["rollback"]
+    assert set(rb) == {"detected", "active", "detected_at", "lost", "restore_id", "diverged"}
+    assert isinstance(rb["detected"], bool) and isinstance(rb["active"], bool)
+    for item in rb["lost"]:
+        assert set(item) == {"seq", "kind", "label"}
+    assert all(isinstance(x, str) for x in state["lessons"])
+    assert isinstance(state["degraded"], bool)
+    assert set(state["memory"]) == {"soul", "backend", "external", "boot"}
     assert state["plan"] == {"guests": []}
-    assert state["lessons"] == []
-    assert state["degraded"] is False
     assert state["family"] == []
 
 

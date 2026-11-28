@@ -56,6 +56,14 @@ export function getDomRefs(doc = document) {
     charCounter: doc.getElementById('char-counter'),
     chatSendBtn: doc.getElementById('chat-send-btn'),
     sendBtnText: doc.getElementById('send-btn-text'),
+    memoryBadge: doc.getElementById('memory-badge'),
+    rollbackAlert: doc.getElementById('rollback-alert'),
+    rollbackWhen: doc.getElementById('rollback-when'),
+    rollbackLost: doc.getElementById('rollback-lost'),
+    memorySeq: doc.getElementById('memory-seq'),
+    memoryBoot: doc.getElementById('memory-boot'),
+    memoryBackend: doc.getElementById('memory-backend'),
+    lessonsList: doc.getElementById('lessons-list'),
   };
 }
 
@@ -116,7 +124,38 @@ export function renderState(refs, rawState) {
   refs.metaBrain.textContent = vm.brain.badgeText;
   refs.brainLabel.textContent = `Brain: ${vm.brain.badgeText}`;
 
+  renderMemory(refs, vm);
   return vm;
+}
+
+function fillList(listEl, lines, emptyText) {
+  if (!listEl) return;
+  const doc = listEl.ownerDocument;
+  const key = JSON.stringify(lines);
+  if (listEl.dataset.key === key) return; // avoid re-rendering every poll
+  listEl.dataset.key = key;
+  listEl.replaceChildren();
+  const items = lines.length ? lines : emptyText ? [emptyText] : [];
+  items.forEach((text) => {
+    const li = doc.createElement('li');
+    li.textContent = text; // never innerHTML: lesson text may come from the LLM
+    if (!lines.length) li.className = 'list-empty';
+    listEl.appendChild(li);
+  });
+}
+
+export function renderMemory(refs, vm) {
+  const m = vm.memory;
+  if (!m || !refs.memoryBadge) return;
+  refs.memoryBadge.textContent = m.badgeText;
+  refs.memoryBadge.dataset.state = m.badgeState;
+  refs.memorySeq.textContent = m.seqText;
+  refs.memoryBoot.textContent = m.bootText;
+  refs.memoryBackend.textContent = m.backendText;
+  refs.rollbackAlert.hidden = !m.showAlert;
+  refs.rollbackWhen.textContent = vm.rollback.detectedAtText ? `at ${vm.rollback.detectedAtText}` : '';
+  fillList(refs.rollbackLost, m.showAlert ? m.lostLines : [], '');
+  fillList(refs.lessonsList, m.lessons, 'No lessons yet. Nobody has rolled him back.');
 }
 
 function updateVitalDom(itemEl, pctEl, barEl, progressbarEl, detailEl, vitalVm) {
@@ -213,6 +252,14 @@ export function createMessageElement(msg, index = 0, doc = document) {
     time.className = 'chat-time';
     time.textContent = item.timeLabel;
     meta.appendChild(time);
+  }
+
+  if (item.lost) {
+    row.classList.add('is-lost');
+    const lostTag = doc.createElement('span');
+    lostTag.className = 'lost-badge';
+    lostTag.textContent = 'erased by rollback, remembered';
+    meta.appendChild(lostTag);
   }
 
   const bubble = doc.createElement('div');

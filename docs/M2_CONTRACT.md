@@ -129,3 +129,35 @@ rollback handling (loop `fail_after` over 0..k), then recovery; divergence with 
 local > store; lost events exactly right (seq, kind, data); lessons and restores survive rollback;
 event_cap pruning; torn journal line; FakeRedis file persistence; UpstashRedis request/response format
 and error mapping via `httpx.MockTransport` (no network).
+
+## State API additions (Gus integration, manager owned)
+
+`GET /api/state` (and `state` inside `POST /api/chat`) now carries live memory instead of M1 placeholders:
+
+```json
+{
+  "mood": "SHOOK",
+  "seq": 45,
+  "rollback": {"detected": true, "active": true, "detected_at": "2026-11-28T18:31:02Z",
+               "lost": [{"seq": 43, "kind": "chat", "label": "You said \"who's bringing pie?\""}],
+               "restore_id": "rb_...", "diverged": false},
+  "lessons": ["Someone rolled my body back and erased 2 chats (events 42-44). ..."],
+  "degraded": false,
+  "memory": {"soul": "gus", "backend": "local-file", "external": false, "boot": "ROLLED_BACK"}
+}
+```
+
+* `seq`: current local event seq (`Soul.seq`).
+* `rollback.detected`: a rollback was newly detected by this process (reported once; a later restart
+  shows `false`). `active`: Gus is still SHOOK about it. `lost`: events erased from the local disk.
+* `lessons`: newest first, max 10, from external memory; last known values kept while degraded.
+* `degraded`: external memory unreachable. Gus keeps working; the loop retries every `GUS_HEARTBEAT_S`.
+* `memory.backend`: `upstash` (`REDIS_GATEWAY` set and `MOCK_CONNECTORS != 1`) or `local-file`
+  (a JSON file next to, never inside, `GUS_HOME`: `<GUS_HOME>-external-memory.json`, override with
+  `SOUL_STORE_FILE`). `memory.boot`: the startup reconcile kind.
+* SHOOK has top mood priority: entered on a new rollback, lasts until Gus has answered two messages
+  or `GUS_SHOOK_S` (300 s), whichever comes first. Chat turns are recorded as `chat` events.
+* `GET /api/history` entries may carry `seq` and `lost: true` (turn erased from disk, remembered
+  from external memory). History is reloaded from external memory at startup.
+* New env vars: `SOUL_NAME` (gus), `REDIS_GATEWAY`, `REDIS_TIMEOUT` (5), `SOUL_STORE_FILE`,
+  `GUS_HEARTBEAT_S` (10), `GUS_SHOOK_S` (300).

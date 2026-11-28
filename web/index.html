@@ -296,6 +296,26 @@
           </div>
         </dl>
       </article>
+
+      <!-- M2: memory that survives rollback (spritesoul) -->
+      <article class="card memory-card" id="memory-card" aria-labelledby="memory-heading">
+        <header class="card-header-row">
+          <h2 id="memory-heading" class="card-title">Gus's Memory</h2>
+          <span id="memory-badge" class="memory-badge" data-state="ok">Remembering</span>
+        </header>
+        <div id="rollback-alert" class="rollback-alert" role="alert" hidden>
+          <strong class="rollback-title">Rollback detected <span id="rollback-when"></span></strong>
+          <p class="rollback-sub">Erased from his disk. He remembers anyway:</p>
+          <ul id="rollback-lost" class="rollback-lost"></ul>
+        </div>
+        <dl class="meta-grid memory-meta" aria-label="Memory status">
+          <div class="meta-cell"><dt>Event Seq</dt><dd id="memory-seq">0</dd></div>
+          <div class="meta-cell"><dt>Last Boot</dt><dd id="memory-boot">—</dd></div>
+          <div class="meta-cell"><dt>Soul Store</dt><dd id="memory-backend">—</dd></div>
+        </dl>
+        <h3 class="memory-subtitle">Lessons (survive rollbacks)</h3>
+        <ul id="lessons-list" class="lessons-list"></ul>
+      </article>
     </section>
 
     <!-- Right Column: Dining Table Chat History & Message Composer -->

@@ -281,6 +281,45 @@ export function mapStateToViewModel(state) {
       detectedAtText: formatIsoTime(rollback.detected_at),
       lostItems,
     },
+    memory: mapMemory(s, lostItems, Boolean(rollback.detected)),
+  };
+}
+
+const BOOT_LABELS = Object.freeze({
+  NEWBORN: 'First boot',
+  COLD_WAKE: 'Normal restart',
+  ROLLED_BACK: 'Rolled back',
+  REINCARNATED: 'Body wiped',
+  RESYNC: 'Resynced',
+  DEGRADED: 'Memory offline',
+});
+
+/**
+ * DOM-free view model for the M2 memory panel.
+ */
+export function mapMemory(s, lostItems = [], rollbackDetected = false) {
+  const mem = s && typeof s.memory === 'object' && s.memory ? s.memory : {};
+  const degraded = Boolean(s && s.degraded);
+  const lessons = Array.isArray(s && s.lessons) ? s.lessons.filter((x) => typeof x === 'string') : [];
+  const seq = Number.isFinite(Number(s && s.seq)) ? Number(s.seq) : 0;
+  const backendText = mem.backend === 'upstash'
+    ? 'Upstash Redis (external)'
+    : mem.backend === 'local-file' ? 'Local file (simulated external)' : (mem.backend || '—');
+  let badgeText = 'Remembering';
+  let badgeState = 'ok';
+  if (degraded) { badgeText = "Can't quite remember"; badgeState = 'degraded'; }
+  else if (rollbackDetected) { badgeText = 'Rolled back, remembers'; badgeState = 'rollback'; }
+  return {
+    seq,
+    seqText: String(seq),
+    bootText: BOOT_LABELS[mem.boot] || (mem.boot ? String(mem.boot) : '—'),
+    backendText,
+    degraded,
+    badgeText,
+    badgeState,
+    lessons,
+    showAlert: rollbackDetected && lostItems.length > 0,
+    lostLines: lostItems.map((it) => `#${it && it.seq != null ? it.seq : '?'} ${it && it.label ? it.label : (it && it.kind) || 'event'}`),
   };
 }
 
@@ -350,6 +389,7 @@ export function normalizeChatMessage(msg, index = 0) {
     moodLabel: MOOD_META[mood].label,
     source,
     sourceBadge: source === 'llm' ? 'LLM' : source === 'canned' ? 'Canned' : null,
+    lost: Boolean(m.lost),
   };
 }
 
