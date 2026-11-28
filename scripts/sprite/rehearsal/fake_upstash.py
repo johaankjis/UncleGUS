@@ -11,6 +11,7 @@ POST /pipeline  body [["CMD", ...], ...] -> [{"result": ...}, ...]  (404 with --
 --connector: mimics the Fly Sprites Upstash connector as observed on 2026-11-28, served
 under CONNECTOR_PREFIX (a /v1/gateway/ URL, so clients pick the path wire):
 GET|POST {prefix}/<cmd>/<arg>/...  [body = last argument]  -> {"result": ...}
+  (the path is percent-decoded before splitting, so an encoded '/' in an argument splits it)
   command must be lowercase and in ALLOWED; the JSON wire ({prefix}/, {prefix}/pipeline),
   uppercase commands and anything else (e.g. hkeys, hsetnx) -> 403
   {"error": "endpoint is not supported by the Upstash Redis connector"}.
@@ -67,14 +68,16 @@ def main() -> int:
         h.wfile.write(data)
 
     def connector(h, raw: bytes):
-        path = urllib.parse.urlsplit(h.path).path
+        # Like the real gateway (verified 2026-11-28: `SET k a%2Fb NX` -> 400 syntax error):
+        # the path is percent-decoded ONCE as a whole and only THEN split on "/".
+        path = urllib.parse.unquote(urllib.parse.urlsplit(h.path).path)
         if not path.startswith(CONNECTOR_PREFIX + "/"):
             return reply(h, 404, {"error": "unknown connector"})
         segs = path[len(CONNECTOR_PREFIX) + 1:].split("/")
         name = segs[0]
         if name not in ALLOWED:  # also rejects "", "pipeline" and uppercase names
             return reply(h, 403, NOT_SUPPORTED)
-        args = [urllib.parse.unquote(x) for x in segs[1:]]
+        args = segs[1:]
         if raw:
             args.append(raw.decode("utf-8"))
         with lock:

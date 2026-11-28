@@ -57,7 +57,8 @@ sprite use uncle-gus-m3a
 sprite file push -s uncle-gus-m3a scripts/sprite/preflight_gateway.py /home/sprite/preflight_gateway.py
 sprite exec -s uncle-gus-m3a -- python3 /home/sprite/preflight_gateway.py
 #   -> must end with {"ok": true, "gateway": "<URL>", "wire": "path", "cleanup_ok": true, "access_ok": true, ...}
-#   STOP unless ok is true AND the printed access policy shows the uncle- name prefix.
+#   STOP unless ok, cleanup_ok and access_ok are all true (access_ok requires every Upstash
+#   connection's policy to be closed -- no allow_all -- and to name the uncle- prefix).
 #   It checks: the Sprite can see the connector (and prints its access policy), then runs
 #   every Redis command spritesoul sends on throwaway keys in the connector's path-style
 #   wire (write + read, a JSON value must round-trip exactly), then deletes them.
@@ -159,12 +160,23 @@ with `["SET", ...]`) and to `/pipeline`. Read-only probes on missing keys then s
   rejected (403)**. spritesoul's write-once events depend on HSETNX.
 * `SET <key> <value> NX` works atomically (throwaway key: first claim `OK`, second `null`, value
   unchanged, deleted afterwards), with `NX` sent as the request body.
+* **The gateway percent-decodes the path before splitting it**: `SET k a%2Fb NX` -> HTTP 400
+  `ERR syntax error`. So a claim that carried the event JSON in the path failed live on the first
+  value containing `/`. Values sent as the request body are byte-exact (JSON with `/`, quotes,
+  spaces, `%`, unicode verified).
+* The content-hash claim protocol below was walked live, step by step, on throwaway keys: winner
+  stages + claims then "crashes" before HSET; a rival stages, loses the claim, repairs the field with
+  the winner's bytes and deletes its own staged value; the winner's retry finds its own digest; a
+  prune (HDEL, DEL claim, DEL value) leaves the seq claimable again; no keys left behind.
 
 So spritesoul's `UpstashRedis` gained `wire="path"` (auto-selected for gateway URLs): keys and
 arguments in the path, the last argument of 2+ in the body, one command per request, HKEYS
-emulated with HGETALL, and HSETNX emulated with an atomic claim key
-(`SET soul:<name>:events:claim:<seq> <event> NX`, then HSET; a lost claim repairs the hash with
-the winner's value). The JSON wire is unchanged for direct Upstash URLs.
+emulated with HGETALL, and HSETNX emulated with a content-hash claim:
+`SET soul:<name>:events:val:<seq>:<sha256> <event>` (value in the body), then
+`SET soul:<name>:events:claim:<seq> <sha256> NX` (only hex in the path), then HSET; a lost claim
+repairs a missing field with the WINNER's staged bytes. Path segments are restricted to
+`[A-Za-z0-9_.:-]`, so arbitrary content can never reach the URL. The JSON wire is unchanged for
+direct Upstash URLs.
 
 ## Sources
 

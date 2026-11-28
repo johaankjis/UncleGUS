@@ -10,15 +10,18 @@ Standard library only (works before any pip install). Checks, in order:
      the gateway knows us) and lists an Upstash connector; prints its base URL.
   2. Every Redis command spritesoul's client sends in that wire, on throwaway keys
      (on the connector: HKEYS is emulated with HGETALL, and HSETNX -- rejected by the
-     connector -- with an atomic claim `SET <hash>:claim:<field> <value> NX` + HSET, so
-     the claim is checked: first SET NX wins, a second cannot overwrite it)
+     connector -- with the content-hash claim: `SET <h>:val:<f>:<sha256> <value>` (value in
+     the body), `SET <h>:claim:<f> <sha256> NX`, then HSET. The preflight walks the whole
+     protocol: a winner that crashes before HSET, a rival whose claim loses and repairs the
+     field with the WINNER's bytes, the winner's retry, and a prune (HDEL + DEL claim/value)
+     after which the seq can be claimed again)
      `spritesoul:preflight:<random>:*`, in the same wire format spritesoul uses
      (see "Wire" below), including a JSON value with quotes, spaces and unicode
      that must round-trip byte for byte. Proves read AND write (a Read Only
      Upstash token fails here). The keys are deleted one by one at the end and read
      back empty; leftover keys make the preflight FAIL (cleanup_ok).
-  Access: the connector's access policy must not be allow_all (summary access_ok);
-     the raw policy is printed so the name prefix can be checked.
+  Access: every Upstash connection's access policy must be a dict without allow_all
+     that names the uncle- prefix (summary access_ok; null when --gateway skips listing).
   3. Informational: whether HKEYS and POST {gateway}/pipeline are allowed
      (spritesoul does not need either on the connector).
 Exit status 0 only if 1 and 2 pass, cleanup_ok, and access_ok (when listed). Prints a JSON summary on the last line.
@@ -35,6 +38,7 @@ Wire (same rule as spritesoul.UpstashRedis wire="auto"):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import secrets
 import sys
@@ -159,65 +163,92 @@ def main() -> int:
     print("== 2. every spritesoul command on throwaway keys (write + read)")
     base = f"spritesoul:preflight:{secrets.token_hex(6)}"
     s, n, h, li, st = (f"{base}:{x}" for x in ("s", "n", "h", "l", "set"))
-    claim = f"{h}:claim:1"
-    value = json.dumps({"id": "évt 1/2", "text": "Pie, \"please\" & thanks % 100", "seq": 1},
-                       ensure_ascii=False)
-    steps = [
-        (["SET", s, "ok"], "OK"),
-        (["GET", s], "ok"),
-        (["INCR", n], 1),
-        *([(["SET", claim, value, "NX"], "OK"),         # atomic write-once claim wins
-           (["SET", claim, "other", "NX"], None),       # a second claim cannot overwrite
-           (["GET", claim], value),                     # the winner's value is intact
-           (["HSET", h, "1", value], 1)]                # then the event lands in the hash
-          if wire == "path" else
-          [(["HSETNX", h, "1", value], 1),
-           (["HSETNX", h, "1", "other"], 0)]),
-        (["HSET", h, "2", "x"], 1),
-        (["HGET", h, "1"], value),
-        (["HMGET", h, "1", "2"], [value, "x"]),
-        (["HGETALL", h], None),            # checked below (field order is not guaranteed)
-        (["HLEN", h], 2),
-        (["HDEL", h, "2"], 1),
-        (["LPUSH", li, "lesson one"], 1),
-        (["RPUSH", li, value], 2),
-        (["LTRIM", li, "0", "9"], "OK"),
-        (["LRANGE", li, "0", "-1"], ["lesson one", value]),
-        (["SADD", st, "R1"], 1),
-        (["SISMEMBER", st, "R1"], 1),
-    ]
+    # The awkward value: slashes (the gateway decodes %2F in paths), quotes, spaces, %, unicode.
+    value = json.dumps({"id": "évt-A 1/2", "text": 'Pie / gravy, "please" & 100% — ünïcode ✓ a/b/c',
+                        "seq": 1}, ensure_ascii=False)
+    other = json.dumps({"id": "évt-B", "text": 'other / writer "x" ü', "seq": 1}, ensure_ascii=False)
+    keys = [s, n, h, li, st]          # every key this run may create, deleted one by one
     results, ok_all = {}, True
+
+    def step(label, cmd, expected):
+        nonlocal ok_all
+        code, payload = redis(gateway, wire, *cmd)
+        good = (code == 200 and isinstance(payload, dict) and "error" not in payload
+                and "result" in payload)
+        got = payload.get("result") if good else None
+        if good:
+            good = expected(got) if callable(expected) else got == expected
+        results[label] = good
+        ok_all &= good
+        shown = payload if not isinstance(payload, dict) or len(json.dumps(payload)) < 160 \
+            else {"result": "<long value>"}
+        print(f"   {'ok ' if good else 'FAIL'} {label:<44} {cmd[0]:<9} -> HTTP {code} {shown!r}")
+        return got
+
+    def hgetall_is(expected_map):
+        def check(got):
+            if isinstance(got, dict):
+                return got == expected_map
+            return (isinstance(got, list) and len(got) % 2 == 0
+                    and dict(zip(got[::2], got[1::2])) == expected_map)
+        return check
+
     try:
-        for cmd, expected in steps:
-            code, payload = redis(gateway, wire, *cmd)
-            got = payload.get("result") if isinstance(payload, dict) else None
-            good = (code == 200 and isinstance(payload, dict) and "error" not in payload
-                    and "result" in payload)
-            if cmd[0] == "HGETALL" and good:
-                flat = got if isinstance(got, list) and len(got) % 2 == 0 else []
-                good = dict(zip(flat[::2], flat[1::2])) == {"1": value, "2": "x"} or got == {"1": value, "2": "x"}
-            elif good:
-                good = got == expected
-            results[cmd[0] if cmd[0] not in results else f"{cmd[0]}#2"] = good
-            shown = payload if not isinstance(payload, dict) or len(json.dumps(payload)) < 200 \
-                else {"result": "<long value>"}
-            print(f"   {'ok ' if good else 'FAIL'} {cmd[0]:<9} -> HTTP {code} {shown!r}")
-            ok_all &= good
+        step("set", ["SET", s, "ok"], "OK")
+        step("get", ["GET", s], "ok")
+        step("incr", ["INCR", n], 1)
+        if wire == "path":
+            # spritesoul's HSETNX emulation on the connector (content-hash claim), step by
+            # step, including a crash window, a competing writer, a retry and a prune.
+            dA = hashlib.sha256(value.encode()).hexdigest()
+            dB = hashlib.sha256(other.encode()).hexdigest()
+            claim, valA, valB = f"{h}:claim:1", f"{h}:val:1:{dA}", f"{h}:val:1:{dB}"
+            keys += [claim, valA, valB]
+            step("claim: winner stages its value (body)", ["SET", valA, value], "OK")
+            step("claim: winner claims with the digest, NX", ["SET", claim, dA, "NX"], "OK")
+            step("claim: (winner crashes) field still empty", ["HGET", h, "1"], None)
+            step("claim: rival stages its value", ["SET", valB, other], "OK")
+            step("claim: rival claim LOSES", ["SET", claim, dB, "NX"], None)
+            step("claim: claim still names the winner", ["GET", claim], dA)
+            win = step("claim: winner value byte-exact", ["GET", valA], value)
+            step("claim: rival repairs with WINNER bytes", ["HSET", h, "1", win or value], 1)
+            step("claim: rival deletes its unused value", ["DEL", valB], 1)
+            step("claim: winner retry re-stages (idempotent)", ["SET", valA, value], "OK")
+            step("claim: winner retry claim -> own digest", ["SET", claim, dA, "NX"], None)
+            step("claim: field == winner value", ["HGET", h, "1"], value)
+        else:
+            step("hsetnx: first write", ["HSETNX", h, "1", value], 1)
+            step("hsetnx: second write refused", ["HSETNX", h, "1", other], 0)
+        step("hset", ["HSET", h, "2", "x"], 1)
+        step("hget", ["HGET", h, "1"], value)
+        step("hmget", ["HMGET", h, "1", "2"], [value, "x"])
+        step("hgetall", ["HGETALL", h], hgetall_is({"1": value, "2": "x"}))
+        step("hlen", ["HLEN", h], 2)
+        step("hdel (2 fields: multi-field form)", ["HDEL", h, "1", "2"], 2)
+        if wire == "path":
+            step("prune: DEL claim", ["DEL", claim], 1)
+            step("prune: DEL value", ["DEL", valA], 1)
+            step("prune: pruned seq claimable again", ["SET", claim, dB, "NX"], "OK")
+        step("lpush", ["LPUSH", li, "lesson one"], 1)
+        step("rpush", ["RPUSH", li, value], 2)
+        step("ltrim", ["LTRIM", li, "0", "9"], "OK")
+        step("lrange", ["LRANGE", li, "0", "-1"], ["lesson one", value])
+        step("sadd", ["SADD", st, "R1"], 1)
+        step("sismember", ["SISMEMBER", st, "R1"], 1)
     finally:
-        for k in (s, n, h, li, st, claim):          # one key per DEL: no multi-key assumptions
-            code, payload = redis(gateway, wire, "DEL", k)
-            print(f"   cleanup DEL {k.rsplit(':', 1)[-1] if k != claim else 'claim'} -> HTTP {code} {payload!r}")
+        for k in keys:                     # one key per DEL: no multi-key assumptions
+            redis(gateway, wire, "DEL", k)
         left = []
-        for k, probe, empty in ((s, ["GET", s], None), (n, ["GET", n], None), (h, ["HLEN", h], 0),
-                                (li, ["LRANGE", li, "0", "-1"], []), (st, ["SISMEMBER", st, "R1"], 0),
-                                (claim, ["GET", claim], None)):
+        empties = {h: (["HLEN", h], 0), li: (["LRANGE", li, "0", "-1"], []),
+                   st: (["SISMEMBER", st, "R1"], 0)}
+        for k in keys:                     # read each key back empty (strings: GET -> null)
+            probe, empty = empties.get(k, (["GET", k], None))
             code, payload = redis(gateway, wire, *probe)
             if not (code == 200 and isinstance(payload, dict) and "result" in payload
                     and payload["result"] == empty):
                 left.append(k)
         summary["cleanup_ok"] = not left
-        if left:
-            print(f"   WARNING: throwaway keys may remain: {left}")
+        print(f"   cleanup: {len(keys)} keys deleted one by one; leftover: {left}")
     summary["commands"] = results
     summary["single_command_ok"] = ok_all
     if not ok_all:
@@ -241,10 +272,16 @@ def main() -> int:
     print(f"   /pipeline -> HTTP {code} {payload!r}")
 
     policies = summary.get("access_policy")
-    summary["access_ok"] = None if policies is None else bool(policies) and not any(
-        isinstance(p, dict) and p.get("allow_all") for p in policies)
-    if summary["access_ok"] is False:
-        print("   FAIL: the connector is open to every Sprite (allow_all); set the uncle- name prefix")
+    if policies is None:
+        summary["access_ok"] = None        # --gateway given: policy not listed, check it by hand
+    else:
+        closed = bool(policies) and all(isinstance(p, dict) and not p.get("allow_all") for p in policies)
+        prefixed = bool(policies) and all("uncle-" in json.dumps(p) for p in policies)
+        summary["access_ok"] = closed and prefixed
+        if not closed:
+            print(f"   FAIL: access policy is open or missing (allow_all / no policy): {policies}")
+        if not prefixed:
+            print(f"   FAIL: access policy does not name the uncle- prefix: {policies}")
     summary["ok"] = bool(ok_all and summary["cleanup_ok"] and summary["access_ok"] is not False)
     print(json.dumps(summary))
     return 0 if summary["ok"] else 1
