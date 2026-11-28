@@ -10,10 +10,12 @@ atomic claim-key protocol tested here).
 All offline, httpx.MockTransport, no network.
 """
 
+import hashlib
+import hashlib
 import json
 import shutil
 import threading
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 import pytest
@@ -94,8 +96,11 @@ def test_exact_request_format_per_command(cmd, suffix, body):
 
 
 def test_percent_encoding_of_awkward_segments():
-    """Space, '/', '%' and unicode in a path segment are percent-encoded;
-    the (last) body argument is sent as raw UTF-8, never encoded."""
+    """With the path-safety guard nothing awkward can ever BE a segment;
+    what remains of percent-encoding is the benign kind (`:` -> `%3A`).
+    Space, '/', '%' and unicode in a would-be SEGMENT are rejected
+    before any request; in the (last-argument) BODY they travel as raw
+    UTF-8, byte-exact, never encoded."""
     seen = {}
 
     def handler(request):
@@ -104,10 +109,14 @@ def test_percent_encoding_of_awkward_segments():
         return httpx.Response(200, json={"result": 1})
 
     store = make_store(handler)
-    store.execute(["HSET", EVENTS, "field with space/and%ünï", "héllo wörld"])
+    # ':' in keys still percent-encodes; the VALUE is the body
+    store.execute(["HSET", EVENTS, "field.with_underscore-dash", "héllo wörld"])
     assert seen["url"] == GATEWAY + "/hset/" + EVENTS_Q \
-        + "/field%20with%20space%2Fand%25%C3%BCn%C3%AF"
+        + "/field.with_underscore-dash"
     assert seen["body"] == "héllo wörld".encode("utf-8")
+    # awkward characters in a segment: refused, nothing sent
+    with pytest.raises(SoulUnavailable):
+        store.execute(["HSET", EVENTS, "field with space/and%ünï", "v"])
 
 
 def test_empty_arguments_raise_soul_unavailable():
@@ -139,16 +148,81 @@ def test_empty_arguments_raise_soul_unavailable():
         store.execute(["HSETNX", EVENTS, "4"])
     with pytest.raises(SoulUnavailable):
         store.execute(["HDEL", EVENTS])
+    # ...and their own inputs BEFORE any write: an empty value would be a
+    # 0-byte body, an empty hash/field can never be a path segment
+    with pytest.raises(SoulUnavailable):
+        store.execute(["HSETNX", EVENTS, "4", ""])
+    with pytest.raises(SoulUnavailable):
+        store.execute(["HSETNX", "", "4", "v"])
+    with pytest.raises(SoulUnavailable):
+        store.execute(["HSETNX", EVENTS, "", "v"])
 
 
-# -- HSETNX on the path wire: the atomic claim-key protocol ----------------------
+# -- the path-safety guard: arbitrary content can never reach a URL -------------
+
+
+def test_path_guard_rejects_unsafe_segment_without_sending():
+    """Any argument that would become a PATH segment -- the command name
+    and every non-last argument -- must match [A-Za-z0-9_.:-]+, else
+    SoulUnavailable naming the command, BEFORE any request is sent."""
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"result": "OK"})
+
+    store = make_store(handler)
+    with pytest.raises(SoulUnavailable, match="bad/key"):  # '/' in a key
+        store.execute(["SET", "bad/key", "v"])
+    with pytest.raises(SoulUnavailable, match="space"):  # space in a field
+        store.execute(["HSET", EVENTS, "field with space", "v"])
+    with pytest.raises(SoulUnavailable, match="GET"):  # empty segment
+        store.execute(["GET", ""])
+    with pytest.raises(SoulUnavailable, match="SET"):  # trailing newline
+        store.execute(["SET", "k\n", "v"])
+    with pytest.raises(SoulUnavailable, match="HSETNX"):  # protocol entry
+        store.execute(["HSETNX", "bad/hash", "4", V4])
+    # a last argument (the BODY) may be anything but empty
+    store.execute(["SET", "k", "v/with slash and ünï"])
+    assert seen == [GATEWAY + "/set/k"]  # only the last one was sent
+
+
+def test_path_pipeline_bad_input_raises_soul_unavailable():
+    """pipeline() with bad input on the path wire raises SoulUnavailable
+    (never TypeError -- the soul maps it to DEGRADED), and nothing is
+    sent: the body list is built before the first request."""
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"result": "OK"})
+
+    store = make_store(handler)
+    with pytest.raises(SoulUnavailable):
+        store.pipeline(None)  # not iterable
+    with pytest.raises(SoulUnavailable):
+        store.pipeline([["GET", "a"], 42])  # a non-iterable command
+    assert seen == []
+
+
+# -- HSETNX on the path wire: the content-hash claim protocol --------------------
 #
 # The connector rejects hsetnx (HTTP 403, verified on the real connector),
-# so the path wire emulates it:
-#     SET {h}:claim:{f} v NX   <- the atomic write-once decision
-#     won   -> HSET h f v, return 1
-#     lost  -> GET claim, HGET h f; missing -> HSET h f {claimed} (repair
-#              with the WINNER's value), return 0
+# and a raw VALUE in a URL path segment is unsafe (the observed gateway
+# decodes %2F back to '/' before splitting the path -> argument shift ->
+# HTTP 400 ERR syntax error; long values -> URL limits). So the path wire
+# emulates HSETNX with a content-hash claim:
+#     d     = sha256(v)
+#     val   = {h}:val:{f}:{d}      <- the staged exact bytes (v in BODY)
+#     claim = {h}:claim:{f}         <- SET claim d NX (hex in path, NX in body)
+#     won  ("OK") -> HSET h f v (v in body)                        -> 1
+#     lost (null) -> GET claim -> w
+#        w is None  -> retry the WHOLE protocol once, then raise
+#        w == d     -> own crashed claim: HSET h f v if field missing -> 0
+#                       (val(d) kept: it is the winner's value key)
+#        w != d     -> winner = GET val(w); HSET h f {winner} if field
+#                       missing (the WINNER's bytes, never ours) ->
+#                       DEL val(d)                                   -> 0
 
 V4 = '{"id":"%s","seq":4}' % ("a" * 32)
 V5 = '{"id":"%s","seq":5}' % ("b" * 32)
@@ -156,6 +230,16 @@ WINNER = '{"id":"%s","seq":4}' % ("w" * 32)
 LOSER = '{"id":"%s","seq":4}' % ("l" * 32)
 CLAIM4 = EVENTS + ":claim:4"
 CLAIM4_Q = quote(CLAIM4, safe="")
+
+
+def dg(v):
+    """The claim coin: the sha256 hex digest of a field value."""
+    return hashlib.sha256(v.encode("utf-8")).hexdigest()
+
+
+def val4(digest):
+    """The staged-value key of field 4, percent-encoded for a URL."""
+    return quote(EVENTS + ":val:4:" + digest, safe="")
 
 
 class ScriptedHandler:
@@ -171,83 +255,164 @@ class ScriptedHandler:
         return httpx.Response(200, json={"result": self.results.pop(0)})
 
 
-def test_hsetnx_claim_win_exact_request_sequence():
-    """Fresh field: SET NX (value as a path segment, body "NX") wins,
-    then exactly one HSET; 1."""
-    t = ScriptedHandler(["OK", 1])  # SET NX -> "OK", HSET -> 1 new field
+def test_hsetnx_uncontended_win_exact_request_sequence():
+    """Fresh field: stage SET val(d) v (value in BODY), claim SET claim d
+    NX (hex in path, NX in body) wins, then exactly one HSET (value in
+    body); 1."""
+    t = ScriptedHandler(["OK", "OK", 1])
     store = make_store(t)
     assert store.execute(["HSETNX", EVENTS, "4", V4]) == 1
     assert t.seen == [
-        (GATEWAY + "/set/" + CLAIM4_Q + "/" + quote(V4, safe=""), b"NX"),
+        (GATEWAY + "/set/" + val4(dg(V4)), V4.encode()),
+        (GATEWAY + "/set/" + CLAIM4_Q + "/" + dg(V4), b"NX"),
         (GATEWAY + "/hset/" + EVENTS_Q + "/4", V4.encode()),
     ]
 
 
-def test_hsetnx_claim_lost_field_present_no_hset():
-    """Claimed and visible: SET NX, GET claim, HGET -- and NO HSET; 0."""
-    t = ScriptedHandler([None, WINNER, WINNER])
+def test_hsetnx_lost_to_own_claim_field_present_no_hset_no_del():
+    """Our own earlier claim (a crashed winner retrying its value) with
+    the field already visible: no HSET, no DEL -- and val(d) is kept (it
+    is the winner's own value key); 0."""
+    t = ScriptedHandler(["OK", None, dg(V4), V4])
     store = make_store(t)
-    assert store.execute(["HSETNX", EVENTS, "4", LOSER]) == 0
+    assert store.execute(["HSETNX", EVENTS, "4", V4]) == 0
     assert t.seen == [
-        (GATEWAY + "/set/" + CLAIM4_Q + "/" + quote(LOSER, safe=""), b"NX"),
+        (GATEWAY + "/set/" + val4(dg(V4)), V4.encode()),
+        (GATEWAY + "/set/" + CLAIM4_Q + "/" + dg(V4), b"NX"),
         (GATEWAY + "/get/" + CLAIM4_Q, b""),
         (GATEWAY + "/hget/" + EVENTS_Q, b"4"),
-    ]  # the loser's value never leaves the client except in that SET NX
-
-
-def test_hsetnx_claim_lost_field_missing_repairs_winners_value():
-    """The winner crashed between claim and HSET: the repair HSETs the
-    WINNER's claimed value, never the caller's; 0."""
-    t = ScriptedHandler([None, WINNER, None, 1])
-    store = make_store(t)
-    assert store.execute(["HSETNX", EVENTS, "4", LOSER]) == 0
-    assert t.seen == [
-        (GATEWAY + "/set/" + CLAIM4_Q + "/" + quote(LOSER, safe=""), b"NX"),
-        (GATEWAY + "/get/" + CLAIM4_Q, b""),
-        (GATEWAY + "/hget/" + EVENTS_Q, b"4"),
-        # the repair: the WINNER's value in the body, not LOSER
-        (GATEWAY + "/hset/" + EVENTS_Q + "/4", WINNER.encode()),
     ]
 
 
+def test_hsetnx_lost_to_own_claim_field_missing_repairs_own_value():
+    """The winner (us, in an earlier crashed attempt) never finished its
+    HSET: the retry finishes OUR write with OUR bytes; 0. val(d) stays."""
+    t = ScriptedHandler(["OK", None, dg(V4), None, 1])
+    store = make_store(t)
+    assert store.execute(["HSETNX", EVENTS, "4", V4]) == 0
+    assert t.seen == [
+        (GATEWAY + "/set/" + val4(dg(V4)), V4.encode()),
+        (GATEWAY + "/set/" + CLAIM4_Q + "/" + dg(V4), b"NX"),
+        (GATEWAY + "/get/" + CLAIM4_Q, b""),
+        (GATEWAY + "/hget/" + EVENTS_Q, b"4"),
+        (GATEWAY + "/hset/" + EVENTS_Q + "/4", V4.encode()),
+    ]
+
+
+def test_hsetnx_lost_to_other_writer_field_present_no_hset():
+    """A different writer won and finished its write: we read ITS staged
+    bytes, do not touch the field, and only clean up our own unused
+    staged value; 0."""
+    t = ScriptedHandler(["OK", None, dg(WINNER), WINNER, WINNER, 1])
+    store = make_store(t)
+    assert store.execute(["HSETNX", EVENTS, "4", LOSER]) == 0
+    assert t.seen == [
+        (GATEWAY + "/set/" + val4(dg(LOSER)), LOSER.encode()),
+        (GATEWAY + "/set/" + CLAIM4_Q + "/" + dg(LOSER), b"NX"),
+        (GATEWAY + "/get/" + CLAIM4_Q, b""),
+        # GET val(w): only the hex digest rides in the path, no body
+        (GATEWAY + "/get/" + val4(dg(WINNER)), b""),
+        (GATEWAY + "/hget/" + EVENTS_Q, b"4"),
+        # our unused staged value is deleted, the winner's is not
+        (GATEWAY + "/del/" + val4(dg(LOSER)), b""),
+    ]
+
+
+def test_hsetnx_lost_to_other_writer_field_missing_repairs_winners_bytes():
+    """The winner crashed between its claim and its HSET: the repair HSETs
+    the WINNER's staged bytes -- never the caller's -- then deletes our
+    own unused staged value; 0."""
+    t = ScriptedHandler(["OK", None, dg(WINNER), WINNER, None, 1, 1])
+    store = make_store(t)
+    assert store.execute(["HSETNX", EVENTS, "4", LOSER]) == 0
+    assert t.seen == [
+        (GATEWAY + "/set/" + val4(dg(LOSER)), LOSER.encode()),
+        (GATEWAY + "/set/" + CLAIM4_Q + "/" + dg(LOSER), b"NX"),
+        (GATEWAY + "/get/" + CLAIM4_Q, b""),
+        (GATEWAY + "/get/" + val4(dg(WINNER)), b""),
+        (GATEWAY + "/hget/" + EVENTS_Q, b"4"),
+        # the repair: the WINNER's value in the body, never LOSER's
+        (GATEWAY + "/hset/" + EVENTS_Q + "/4", WINNER.encode()),
+        (GATEWAY + "/del/" + val4(dg(LOSER)), b""),
+    ]
+
+
+def test_hsetnx_won_claim_then_hset_failure_leaves_repair_anchor():
+    """The HSET after a WON claim fails (torn write): SoulUnavailable,
+    and the claim plus the staged value stay behind as the repair
+    anchor -- the same writer's retry then finishes the write through
+    the lost-to-own-claim lane."""
+    fake = FakeRedis()
+    store = PathEmulatorStore(fake)
+    store.fail_after = store.calls + 2  # stage + claim applied, HSET fails
+    with pytest.raises(SoulUnavailable):
+        store.execute(["HSETNX", EVENTS, "4", V4])
+    store.clear_failures()
+    # the torn state: claim + staged value durable, field not yet visible
+    assert fake.execute(["GET", CLAIM4]) == dg(V4)
+    assert fake.execute(["GET", EVENTS + ":val:4:" + dg(V4)]) == V4
+    assert fake.execute(["HGET", EVENTS, "4"]) is None
+    # same writer, same value: own-claim lane, repair with its own bytes
+    assert store.execute(["HSETNX", EVENTS, "4", V4]) == 0
+    assert fake.execute(["HGET", EVENTS, "4"]) == V4
+    assert store.rejected == []
+
+
 def test_hsetnx_claim_vanished_retries_once_then_raises():
-    """A claim key that existed for SET NX but not for GET: the whole
-    protocol runs ONCE more (a fresh claim may legitimately win), then
-    SoulUnavailable -- never an endless loop."""
-    t = ScriptedHandler([None, None, None, None])
+    """A claim key that existed for the SET NX but not for the GET: the
+    whole protocol (stage included) runs ONCE more -- after a vanish a
+    fresh claim may legitimately win -- then SoulUnavailable. Never
+    loops."""
+    t = ScriptedHandler(["OK", None, None, "OK", None, None])
     store = make_store(t)
     with pytest.raises(SoulUnavailable, match="vanished"):
         store.execute(["HSETNX", EVENTS, "4", V4])
-    assert len(t.seen) == 4  # two full attempts: SET NX, GET each
+    assert len(t.seen) == 6  # two full attempts: stage, claim, GET each
 
 
 def test_hsetnx_claim_vanished_retry_wins_the_field():
     """The vanish-retry can legitimately win: the second attempt's SET NX
     claims, its HSET lands, return 1."""
-    t = ScriptedHandler([None, None, "OK", 1])
+    t = ScriptedHandler(["OK", None, None, "OK", "OK", 1])
     store = make_store(t)
     assert store.execute(["HSETNX", EVENTS, "4", V4]) == 1
     assert t.seen == [
-        (GATEWAY + "/set/" + CLAIM4_Q + "/" + quote(V4, safe=""), b"NX"),
+        (GATEWAY + "/set/" + val4(dg(V4)), V4.encode()),
+        (GATEWAY + "/set/" + CLAIM4_Q + "/" + dg(V4), b"NX"),
         (GATEWAY + "/get/" + CLAIM4_Q, b""),
-        (GATEWAY + "/set/" + CLAIM4_Q + "/" + quote(V4, safe=""), b"NX"),
+        (GATEWAY + "/set/" + val4(dg(V4)), V4.encode()),
+        (GATEWAY + "/set/" + CLAIM4_Q + "/" + dg(V4), b"NX"),
         (GATEWAY + "/hset/" + EVENTS_Q + "/4", V4.encode()),
     ]
 
 
-def test_hdel_deletes_claim_keys_after_hdel():
-    """HDEL goes out as itself; then ONE DEL carries every claim key
-    (last-arg-in-body respected); the HDEL result is returned."""
-    t = ScriptedHandler([2, 2])
+def test_hsetnx_winners_staged_value_missing_cannot_repair():
+    """A torn claim naming a value key that holds nothing (only possible
+    if the store was wiped underneath the protocol): no honest repair
+    exists, so SoulUnavailable -- never a write with OUR bytes."""
+    t = ScriptedHandler(["OK", None, dg(WINNER), None, None])
+    store = make_store(t)
+    with pytest.raises(SoulUnavailable, match="cannot repair"):
+        store.execute(["HSETNX", EVENTS, "4", LOSER])
+    assert len(t.seen) == 5  # stage, claim, GET claim, GET val, HGET
+
+
+def test_hdel_deletes_per_field_claims_and_vals_one_by_one():
+    """HDEL goes out as itself; then per field ONE BY ONE: GET claim,
+    DEL claim, DEL val -- never a multi-key DEL (a 1-arg DEL sends
+    everything in the path, no body). The HDEL result is returned."""
+    t = ScriptedHandler([2, "d4", 1, 1, None, 0])
     store = make_store(t)
     assert store.execute(["HDEL", EVENTS, "4", "5"]) == 2
-    claim5 = quote(EVENTS + ":claim:5", safe="")
+    claim5_q = quote(EVENTS + ":claim:5", safe="")
     assert t.seen == [
         (GATEWAY + "/hdel/" + EVENTS_Q + "/4", b"5"),
-        (GATEWAY + "/del/" + CLAIM4_Q, (EVENTS + ":claim:5").encode()),
-        # ^ 2+ args: the LAST claim key rides in the body
+        (GATEWAY + "/get/" + CLAIM4_Q, b""),   # GET claim 4 -> its digest
+        (GATEWAY + "/del/" + CLAIM4_Q, b""),   # DEL claim 4
+        (GATEWAY + "/del/" + val4("d4"), b""),  # DEL val 4 (its digest)
+        (GATEWAY + "/get/" + claim5_q, b""),   # GET claim 5 (never claimed)
+        (GATEWAY + "/del/" + claim5_q, b""),   # DEL claim 5 anyway
     ]
-    assert claim5  # spelled the same way the store does
 
 
 def test_json_wire_hsetnx_is_byte_identical_real_hsetnx():
@@ -318,10 +483,11 @@ def test_hkeys_translation_odd_length_payload_raises():
         store.execute(["HKEYS", EVENTS])
 
 
-def test_claims_never_leak_into_events_hgetall_or_hkeys():
-    """Claim keys are plain STRING keys outside the events hash: they
-    never appear in the hash's HGETALL/HKEYS/HLEN results (the walk and
-    the write-once guarantees in soul.py read those)."""
+def test_claims_and_vals_never_leak_into_events_hash_reads():
+    """Claim and staged-value keys are plain STRING keys outside the
+    events hash: they never appear in the hash's HGETALL/HKEYS/HLEN
+    results (the walk and the write-once guarantees in soul.py read
+    those)."""
     store = PathEmulatorStore()
     assert store.execute(["HSETNX", EVENTS, "4", V4]) == 1
     assert store.execute(["HSETNX", EVENTS, "5", V5]) == 1
@@ -330,12 +496,16 @@ def test_claims_never_leak_into_events_hgetall_or_hkeys():
     assert store.execute(["HKEYS", EVENTS]) and \
         sorted(store.execute(["HKEYS", EVENTS])) == ["4", "5"]
     assert store.execute(["HLEN", EVENTS]) == 2
-    # the claims exist, as separate keys, holding the exact field values
-    assert store.execute(["GET", CLAIM4]) == V4
-    assert store.execute(["GET", EVENTS + ":claim:5"]) == V5
-    # and a pruned field can be written again once HDEL cleared its claim
+    # the claims exist, as separate keys, holding the WINNERS' digests,
+    # and the value keys hold the exact staged field bytes
+    assert store.execute(["GET", CLAIM4]) == dg(V4)
+    assert store.execute(["GET", EVENTS + ":val:4:" + dg(V4)]) == V4
+    assert store.execute(["GET", EVENTS + ":val:5:" + dg(V5)]) == V5
+    # and a pruned field can be written again once HDEL cleared its
+    # claim AND its staged value
     assert store.execute(["HDEL", EVENTS, "4"]) == 1
     assert store.execute(["GET", CLAIM4]) is None
+    assert store.execute(["GET", EVENTS + ":val:4:" + dg(V4)]) is None
     assert store.execute(["HSETNX", EVENTS, "4", "again"]) == 1
     assert store.execute(["HGET", EVENTS, "4"]) == "again"
     assert store.rejected == []
@@ -476,12 +646,16 @@ def test_fakeredis_hgetall_flat_shape():
 # Enforces: root "/" and "/pipeline" -> 403; the command segment must be
 # LOWERCASE and within the allow-list (HSETNX is NOT in it -- the real
 # connector rejects it, so only the emulated claim protocol may pass here);
-# a POST body is appended as the LAST argument; path segments are
-# percent-DECODED exactly once (parsed from request.url.raw_path, the still-
-# encoded bytes -- request.url.path is already decoded). Backed by FakeRedis,
-# so a full spritesoul lifecycle can run through UpstashRedis(wire="path").
-# A lock serializes command application (real Redis single-command
-# atomicity), shared per backing fake across emulator instances.
+# a POST body is appended as the LAST argument. Fidelity with the observed
+# gateway: the RAW path (before any "?") is percent-DECODED ONCE AS A WHOLE
+# and THEN split on "/" -- so an encoded "%2F" inside a path segment
+# becomes a real separator and shifts the argument list, exactly like the
+# live gateway does (verified: "SET k 'a/b' NX" with the value in a path
+# segment -> HTTP 400 "ERR syntax error"). Bodies are byte-exact and never
+# decoded. Backed by FakeRedis, so a full spritesoul lifecycle can run
+# through UpstashRedis(wire="path"). A lock serializes command application
+# (real Redis single-command atomicity), shared per backing fake across
+# emulator instances.
 
 ALLOWED = {
     # read-only probes observed on the real connector
@@ -502,7 +676,6 @@ ALLOWED = {
 
 def make_connector_emulator(fake, rejected, urls=None):
     """MockTransport handler emulating the Fly Sprites Upstash connector."""
-    from urllib.parse import unquote
 
     lock = getattr(fake, "_emulator_lock", None)
     if lock is None:
@@ -513,13 +686,18 @@ def make_connector_emulator(fake, rejected, urls=None):
             urls.append(str(request.url))
         assert request.method == "POST"
         # raw_path: the still-percent-encoded bytes (path would already
-        # be decoded; unquoting it again would decode "%" twice).
+        # be decoded; unquoting it again would decode "%" twice). Decode
+        # ONCE AS A WHOLE, THEN split on "/" -- reproducing the observed
+        # gateway, which turns an encoded %2F inside a segment back into
+        # a real separator (argument shift -> HTTP 400 ERR syntax error
+        # on the real connector; here the shifted SET lands in FakeRedis,
+        # whose strict SET rejects it and maps to a 200 {"error"}).
         raw = request.url.raw_path
         path = raw.split(b"?", 1)[0].decode("utf-8", "replace")
         if path in (GW_PATH, GW_PATH + "/", GW_PATH + "/pipeline"):
             rejected.append(("endpoint", path))
             return httpx.Response(403, json={"error": REJECT_MSG})
-        parts = [unquote(p) for p in path[len(GW_PATH) + 1:].split("/")]
+        parts = unquote(path[len(GW_PATH) + 1:]).split("/")
         cmd, args = parts[0], parts[1:]
         if cmd != cmd.lower() or cmd not in ALLOWED:
             rejected.append(("command", path))
@@ -611,12 +789,43 @@ def test_emulator_rejects_json_wire_and_uppercase():
                        ("command", GW_PATH + "/hsetnx/h/f/v")]
 
 
+def test_old_value_in_path_protocol_fails_new_protocol_passes():
+    """Regression, against the gateway-faithful emulator: the OLD claim
+    protocol sent the VALUE as a URL path segment (``SET {claim}
+    {value} NX``). The observed gateway percent-decodes ``%2F`` back to
+    ``/`` BEFORE splitting the path, so a slash-containing value shifted
+    the argument list (verified live: HTTP 400 ``ERR syntax error``; here
+    the shifted ``SET k a b NX`` hits FakeRedis's strict SET and comes
+    back as an error). The content-hash protocol sends only hex digests
+    in the path -- the value travels as the byte-exact body and lands."""
+    fake = FakeRedis()
+    rejected = []
+    client = httpx.Client(transport=httpx.MockTransport(
+        make_connector_emulator(fake, rejected)))
+    v = json.dumps({"id": "a" * 32, "seq": 4,
+                    "text": 'turkey/grav%y "ünï" — extra'})
+    # OLD protocol, by hand: the value percent-encoded into a path segment
+    r = client.post(GATEWAY + "/set/" + CLAIM4_Q + "/" + quote(v, safe=""),
+                    content=b"NX")
+    assert r.status_code == 200 and "error" in json.loads(r.text)
+    assert fake.execute(["HGET", EVENTS, "4"]) is None  # nothing landed
+    # NEW protocol: the value only ever travels in the body
+    store = UpstashRedis(GATEWAY, client=client, wire="path")
+    assert store.execute(["HSETNX", EVENTS, "4", v]) == 1
+    assert fake.execute(["HGET", EVENTS, "4"]) == v
+    assert fake.execute(["GET", CLAIM4]) == dg(v)
+    assert fake.execute(["GET", EVENTS + ":val:4:" + dg(v)]) == v
+    assert rejected == []
+
+
 def test_soul_rollback_lifecycle_over_connector_emulator(tmp_path):
     """End to end through UpstashRedis(wire="path") against the emulator:
-    NEWBORN boot, events recorded, a rolled-back local journal detected
-    with the lost events identified, lessons and one restores record kept,
-    the next restart a boring COLD_WAKE -- and the connector never saw a
-    request it would reject."""
+    NEWBORN boot, events recorded -- with slashes, quotes, spaces and
+    unicode in the event text, the bytes that must never touch a URL --
+    a rolled-back local journal detected with the lost events identified,
+    lessons and one restores record kept, the next restart a boring
+    COLD_WAKE -- and the connector never saw a request it would reject,
+    nor an awkward byte in any URL."""
     from helpers import SteadyClock
 
     fake = FakeRedis()
@@ -631,11 +840,11 @@ def test_soul_rollback_lifecycle_over_connector_emulator(tmp_path):
     soul = Soul(name="gus", local_dir=home, store=store, clock=clock)
     assert soul.reconcile().kind == "NEWBORN"
     for n in range(3):
-        soul.record("note", {"i": n})
+        soul.record("chat", {"text": f"turkey/grav%y {n} — \"extra\" ünï"})
     cp = tmp_path / "checkpoint"
     shutil.copytree(home, cp)
-    lisa = soul.record("invite", {"to": "lisa"})   # seq 4, after the checkpoint
-    bob = soul.record("invite", {"to": "bob"})      # seq 5
+    lisa = soul.record("invite", {"to": 'Lïsa/Gràce "Tía" Mário'})  # seq 4
+    bob = soul.record("invite", {"to": "Böb/b's \"Aunt\""})          # seq 5
 
     # restore the checkpoint: the journal rolls back, the store does not
     shutil.rmtree(home)
@@ -645,7 +854,8 @@ def test_soul_rollback_lifecycle_over_connector_emulator(tmp_path):
     assert r2.kind == "ROLLED_BACK"
     assert r2.new_detection is True
     assert [(e.seq, e.kind, e.data) for e in r2.lost_events] == [
-        (4, "invite", {"to": "lisa"}), (5, "invite", {"to": "bob"})]
+        (4, "invite", {"to": 'Lïsa/Gràce "Tía" Mário'}),
+        (5, "invite", {"to": "Böb/b's \"Aunt\""})]
     assert s2.add_lesson("Never re-invite without checking the ledger.")
     assert "Never re-invite" in " ".join(s2.lessons())
     recs = s2.restores()
@@ -664,89 +874,234 @@ def test_soul_rollback_lifecycle_over_connector_emulator(tmp_path):
     # rollback_detected marker, and nothing duplicated
     from helpers import hash_events
     he = hash_events(fake)
-    assert he[4]["kind"] == "invite" and he[4]["data"] == {"to": "lisa"}
-    assert he[5]["kind"] == "invite" and he[5]["data"] == {"to": "bob"}
+    assert he[4]["kind"] == "invite" \
+        and he[4]["data"] == {"to": 'Lïsa/Gràce "Tía" Mário'}
+    assert he[5]["kind"] == "invite" \
+        and he[5]["data"] == {"to": "Böb/b's \"Aunt\""}
     assert he[6]["kind"] == "rollback_detected"
-    assert len(he) == 6  # 3 notes + 2 invites + the marker
+    assert len(he) == 6  # 3 chats + 2 invites + the marker
 
-    # every request was a per-command path; the connector saw ZERO rejects
+    # every request was a per-command path; the connector saw ZERO
+    # rejects; and the awkward bytes only ever traveled in BODIES: no
+    # encoded slash or space ever appears in any URL
     assert urls
     assert all(u.startswith(GATEWAY + "/") and "/pipeline" not in u
                and u != GATEWAY + "/" for u in urls)
+    assert all("%2F" not in u and "%20" not in u for u in urls)
     assert rejected == []
 
 
-# -- crash recovery of the claim protocol, through the connector emulator -------
+def test_soul_rollback_with_event_cap_prunes_claims_and_vals(tmp_path):
+    """The prune path, end to end over the connector emulator: with a
+    small event_cap, reconcile's HDEL prunes the oldest store events --
+    and the path wire's per-field claim/val cleanup runs with it, so no
+    claim or staged-value key survives for a pruned seq (a pruned field
+    can be written again, like on real Redis). Zero rejects."""
+    from helpers import SteadyClock
+
+    fake = FakeRedis()
+    rejected, urls = [], []
+    store = UpstashRedis(GATEWAY, client=httpx.Client(transport=httpx.MockTransport(
+        make_connector_emulator(fake, rejected, urls))))
+    home = tmp_path / "home"
+    clock = SteadyClock()
+    cap = 4
+    soul = Soul(name="gus", local_dir=home, store=store, clock=clock,
+                event_cap=cap)
+    assert soul.reconcile().kind == "NEWBORN"
+    for n in range(3):
+        soul.record("chat", {"text": f"turkey/grav%y {n} — \"extra\" ünï"})
+    cp = tmp_path / "checkpoint"
+    shutil.copytree(home, cp)
+    soul.record("invite", {"to": 'Lïsa/Gràce "Tía" Mário'})  # seq 4
+    soul.record("invite", {"to": "Böb/b's \"Aunt\""})         # seq 5
+
+    # restore: the journal rolls back to 3 chats, the store is ahead at 5
+    shutil.rmtree(home)
+    shutil.copytree(cp, home)
+    s2 = Soul(name="gus", local_dir=home, store=store, clock=clock,
+              event_cap=cap)
+    r2 = s2.reconcile()
+    assert r2.kind == "ROLLED_BACK"
+    assert len(s2.restores()) == 1
+
+    # the store now holds 1..6 (3 chats + 2 invites + the rd @ 6); cap 4
+    # prunes seqs 1 and 2 -- HDEL plus the per-field claim/val cleanup
+    from helpers import hash_events
+    he = hash_events(fake)
+    assert sorted(he) == [3, 4, 5, 6]
+    assert fake.execute(["HGET", EVENTS, "1"]) is None
+    assert fake.execute(["HGET", EVENTS, "2"]) is None
+    # no claim or staged-value key survives for a PRUNED seq
+    leftovers = sorted(k for k in fake._data
+                        if ":claim:" in k or ":val:" in k)
+    assert all(k.startswith(EVENTS + ":") for k in leftovers), leftovers
+    assert not any(k.startswith((EVENTS + ":claim:1", EVENTS + ":val:1",
+                                 EVENTS + ":claim:2", EVENTS + ":val:2"))
+                   for k in leftovers), leftovers
+    # the LIVE seqs keep their bookkeeping, naming their fields' bytes
+    for seq in ("3", "4", "5", "6"):
+        digest = fake.execute(["GET", EVENTS + ":claim:" + seq])
+        field = fake.execute(["HGET", EVENTS, seq])
+        assert digest == dg(field)
+        assert fake.execute(["GET", EVENTS + ":val:" + seq + ":" + digest]) \
+            == field
+    # and the pruned seq can be written again: a fresh claim wins
+    s3 = Soul(name="gus", local_dir=home, store=store, clock=clock,
+              event_cap=cap)
+    assert s3.reconcile().kind == "COLD_WAKE"
+    s3.record("chat", {"text": "again/please"})  # seq 7
+    field7 = fake.execute(["HGET", EVENTS, "7"])
+    assert field7 is not None
+    assert fake.execute(["GET", EVENTS + ":claim:7"]) == dg(field7)
+    assert fake.execute(["GET", EVENTS + ":val:7:" + dg(field7)]) == field7
+    assert all("%2F" not in u and "%20" not in u for u in urls)
+    assert rejected == []
+
+
+# -- crash windows: fault injection at EVERY command index of the protocol -------
 #
-# The backing FakeRedis's fault injection stands in for "the winner's
-# process died mid-protocol": an injected failure -> 200 {"error": ...}
-# -> SoulUnavailable on the client.
+# The backing FakeRedis's fault injection stands in for "a process died
+# mid-protocol": an injected failure -> 200 {"error": ...} ->
+# SoulUnavailable on the client. The emulated HSETNX has command windows
+# real HSETNX could never tear (stage / claim / lost-claim repair), so
+# every index is exercised, followed by (a) the same writer retrying and
+# (b) a different writer.
+
+VA = json.dumps({"id": "a" * 32, "seq": 4, "kind": "note",
+                 "text": 'turkey & "gravy"/råva — ünï'})
+VB = json.dumps({"id": "b" * 32, "seq": 4, "kind": "note",
+                 "text": 'cräanberry "sauce"/75% — ünï'})
+VW = json.dumps({"id": "w" * 32, "seq": 4, "kind": "note",
+                 "text": 'stûffing "extra"/helping — ünï'})
+VX = json.dumps({"id": "x" * 32, "seq": 4, "kind": "note",
+                 "text": 'mâshed "potatoes"/peel — ünï'})
+VL4 = json.dumps({"id": "l" * 32, "seq": 4, "kind": "note",
+                  "text": 'green "bean"/casserole — ünï'})
 
 
-def test_crash_recovery_winner_hset_fails_then_same_writer_retries():
-    """(i) The winner's HSET fails right after its successful claim ->
-    SoulUnavailable (the event may or may not be visible). The SAME writer
-    retrying with the SAME value: the claim is lost, the field is missing,
-    the repair HSETs the winner's (== its own) value, returns 0 -- and a
-    _mirror_event-style id comparison holds on the stored event."""
-    store = PathEmulatorStore()
-    v = '{"id":"%s","seq":4,"kind":"note"}' % ("a" * 32)
-    store.fail_after = 1  # fake command #1 = the HSET after the claim
-    with pytest.raises(SoulUnavailable):
-        store.execute(["HSETNX", EVENTS, "4", v])
-    store.clear_failures()
-    # the torn state: claim durable, field not yet visible
-    assert store.execute(["GET", CLAIM4]) == v
-    assert store.execute(["HGET", EVENTS, "4"]) is None
+def _surviving_vals(fake, genuine):
+    """Every surviving val key must hold the exact bytes of some
+    genuinely staged (or written) value, at its own digest -- at most
+    ORPHAN val keys are ever left behind, never corruption. And a
+    surviving claim always names the digest of what the field ended up
+    holding (its winner's bytes)."""
+    for k, val in fake._data.items():
+        if ":val:" in k:
+            assert val in genuine, (k, val)
+            assert k.endswith(dg(val)), (k, val)
+    claim = fake._data.get(CLAIM4)
+    if claim is not None:
+        field = fake._data.get(EVENTS, {}).get("4")
+        assert field is not None  # a claim implies a written/repaired field
+        assert claim == dg(field)
 
-    # same writer, same value: repair with the WINNER's value, return 0
-    assert store.execute(["HSETNX", EVENTS, "4", v]) == 0
-    stored = json.loads(store.execute(["HGET", EVENTS, "4"]))
-    assert stored == json.loads(v)  # byte-identical, so the id matches:
-    assert stored["id"] == json.loads(v)["id"]  # _mirror_event's comparison
+
+@pytest.mark.parametrize("crash", range(4))  # 0=before stage .. 3=full win
+@pytest.mark.parametrize("retrier", ["same", "different"])
+def test_hsetnx_winner_crash_at_every_command_index(crash, retrier):
+    """Crash the FIRST writer `crash` commands deep into the emulated
+    HSETNX (stage / claim / HSET), then let (a) the SAME writer or (b) a
+    DIFFERENT writer retry: the final field always equals the CLAIM
+    WINNER's bytes -- the original writer's if its claim survived the
+    crash, the retrier's if nothing was claimed yet -- never the
+    loser's."""
+    fake = FakeRedis()
+    first = PathEmulatorStore(fake)
+    first.fail_after = first.calls + crash
+    if crash == 3:  # stage + claim + HSET all applied: clean win
+        assert first.execute(["HSETNX", EVENTS, "4", VA]) == 1
+    else:
+        with pytest.raises(SoulUnavailable):
+            first.execute(["HSETNX", EVENTS, "4", VA])
+    first.clear_failures()
+
+    retry_value = VA if retrier == "same" else VB
+    store = PathEmulatorStore(fake)
+    out = store.execute(["HSETNX", EVENTS, "4", retry_value])
+    assert out in (0, 1)
+    expected = VA if crash >= 2 else retry_value  # claim survived?
+    assert fake.execute(["HGET", EVENTS, "4"]) == expected
+    assert fake.execute(["GET", CLAIM4]) == dg(expected)
+    assert fake.execute(["GET", EVENTS + ":val:4:" + dg(expected)]) \
+        == expected
+    # at most orphan val keys: each holds its own staged bytes
+    _surviving_vals(fake, (VA, VB))
     assert store.rejected == []
 
 
-def test_crash_recovery_different_writer_never_overwrites_the_winner():
-    """(ii) After (i)'s torn claim, a DIFFERENT writer with a DIFFERENT
-    value at the same seq: returns 0, and the field ends up with the
-    WINNER's value -- the loser's bytes never reach the store."""
+@pytest.mark.parametrize("crash", range(8))  # every index of the LOST path
+@pytest.mark.parametrize("retrier", ["same", "third"])
+def test_hsetnx_loser_crash_at_every_command_index(crash, retrier):
+    """A torn winner (claim + staged value durable, field NOT yet
+    visible -- a crash between claim and HSET), then a DIFFERENT writer
+    loses the claim and itself crashes `crash` commands deep into its
+    lost-claim protocol (stage / lose claim / GET claim / GET val /
+    HGET / repair HSET / DEL own val). Retried by (a) the same loser or
+    (b) a third writer: the final field is ALWAYS the claim winner's
+    bytes, repaired byte-identically, never overwritten."""
     fake = FakeRedis()
-    # the torn state, built directly: a claim with no visible field
-    fake.execute(["SET", CLAIM4, WINNER])
+    fake.execute(["SET", CLAIM4, dg(VW)])
+    fake.execute(["SET", EVENTS + ":val:4:" + dg(VW), VW])
+
+    loser = PathEmulatorStore(fake)
+    loser.fail_after = loser.calls + crash
+    if crash == 7:  # the whole lost-claim protocol applied
+        assert loser.execute(["HSETNX", EVENTS, "4", VL4]) == 0
+    else:
+        with pytest.raises(SoulUnavailable):
+            loser.execute(["HSETNX", EVENTS, "4", VL4])
+    loser.clear_failures()
+
+    retry_value = VL4 if retrier == "same" else VX
     store = PathEmulatorStore(fake)
-    assert store.execute(["HSETNX", EVENTS, "4", LOSER]) == 0
-    assert store.execute(["HGET", EVENTS, "4"]) == WINNER
-    assert LOSER not in [v for v in fake._data.values()]  # never stored
-    assert store.execute(["GET", CLAIM4]) == WINNER
+    assert store.execute(["HSETNX", EVENTS, "4", retry_value]) == 0
+    # ALWAYS the claim winner's bytes, however the crashes tore it
+    assert fake.execute(["HGET", EVENTS, "4"]) == VW
+    assert fake.execute(["GET", CLAIM4]) == dg(VW)
+    assert fake.execute(["GET", EVENTS + ":val:4:" + dg(VW)]) == VW
+    # at most orphan val keys: each holds its own staged bytes
+    _surviving_vals(fake, (VW, VL4, VX))
     assert store.rejected == []
 
 
 def test_concurrent_hsetnx_exactly_one_winner():
-    """(iii) Two threads race HSETNX on one seq with different values,
-    through the emulator: exactly one returns 1, and the final field and
-    claim both hold THAT winner's value (per-command atomicity in the
-    emulator = real Redis SET ... NX semantics)."""
+    """N threads race HSETNX on one seq with different JSON values --
+    slashes, quotes, spaces and unicode inside -- through the emulator
+    (per-command atomicity = real Redis SET ... NX semantics): exactly
+    one returns 1, the final field equals THAT winner's value, the claim
+    holds its digest, and val(claim digest) holds its bytes. Every
+    loser repairs with the winner's bytes and cleans its own staged
+    value up."""
     fake = FakeRedis()
-    stores = [PathEmulatorStore(fake) for _ in range(2)]
+    n = 8
+    stores = [PathEmulatorStore(fake) for _ in range(n)]
+    values = [json.dumps({"id": chr(ord("a") + i) * 32, "seq": 4,
+                           "text": f'turkey & "gravy"/råva {i} — ünï'})
+              for i in range(n)]
     results = {}
 
-    def run(tag, store, v):
-        results[tag] = store.execute(["HSETNX", EVENTS, "4", v])
+    def run(i):
+        results[i] = stores[i].execute(["HSETNX", EVENTS, "4", values[i]])
 
-    threads = [threading.Thread(target=run, args=(tag, s, v))
-               for tag, s, v in zip("ab", stores, (V4, LOSER))]
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(n)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
 
-    winners = [tag for tag, r in results.items() if r == 1]
-    assert winners == ["a"] or winners == ["b"]
-    assert sorted(results.values()) == [0, 1]
-    winner_v = V4 if winners == ["a"] else LOSER
-    assert fake.execute(["HGET", EVENTS, "4"]) == winner_v
-    assert fake.execute(["GET", CLAIM4]) == winner_v
+    winners = [i for i, r in results.items() if r == 1]
+    assert len(winners) == 1
+    assert sorted(results.values()) == [0] * (n - 1) + [1]
+    w = winners[0]
+    digest = fake.execute(["GET", CLAIM4])
+    assert digest == dg(values[w])
+    assert fake.execute(["HGET", EVENTS, "4"]) == values[w]
+    assert fake.execute(["GET", EVENTS + ":val:4:" + digest]) == values[w]
+    # every loser deleted its own staged value: only the winner's
+    # value key survives
+    val_keys = sorted(k for k in fake._data if ":val:" in k)
+    assert val_keys == [EVENTS + ":val:4:" + digest]
 
 
 # -- soul-level scenarios through the emulator ----------------------------------
