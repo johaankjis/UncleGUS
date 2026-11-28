@@ -12,7 +12,7 @@ set -euo pipefail
 APP_DIR="${APP_DIR:-/home/sprite/uncle-gus}"
 GUS_HOME="${GUS_HOME:-/home/sprite/.gus}"
 TARBALL="${TARBALL:-/home/sprite/uncle-gus.tgz}"
-for v in "$REDIS_GATEWAY" "$SOUL_NAME" "$GUS_HOME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}"; do
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "$GUS_HOME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}"; do
   case "$v" in *,*) echo "env value contains a comma (sprite-env --env is comma-separated): $v" >&2; exit 2 ;; esac
 done
 

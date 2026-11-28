@@ -12,7 +12,7 @@ POST /pipeline  body [["CMD", ...], ...] -> [{"result": ...}, ...]  (404 with --
 under CONNECTOR_PREFIX (a /v1/gateway/ URL, so clients pick the path wire):
 GET|POST {prefix}/<cmd>/<arg>/...  [body = last argument]  -> {"result": ...}
   command must be lowercase and in ALLOWED; the JSON wire ({prefix}/, {prefix}/pipeline),
-  uppercase commands and anything else (e.g. hkeys) -> 403
+  uppercase commands and anything else (e.g. hkeys, hsetnx) -> 403
   {"error": "endpoint is not supported by the Upstash Redis connector"}.
 Used by fake_sprite.py to rehearse scripts/sprite/validate_m3a.py. It proves nothing
 about Fly or Upstash; only that our scripts and the REST client behave.
@@ -33,11 +33,12 @@ from spritesoul import FakeRedis, SoulUnavailable  # noqa: E402
 
 
 CONNECTOR_PREFIX = "/v1/gateway/upstash/rehearsal"
-# Observed allowed on the real connector (read-only probes) + the writes spritesoul uses
-# (Fly: "individual key/value, hash, list, set and sorted-set commands").
+# Observed on the real connector, 2026-11-28 (read probes + write preflight): allowed.
+# NOT allowed there (403): hsetnx, hkeys, hvals, hscan, hstrlen, strlen, type, scan, keys,
+# dbsize, info, the JSON wire (root POST) and /pipeline.
 ALLOWED = {"get", "exists", "lrange", "hget", "hmget", "hlen", "hgetall", "hexists", "sismember",
            "smembers", "scard", "llen", "lindex", "mget", "ttl", "zrange", "ping",
-           "set", "del", "incr", "hset", "hsetnx", "hdel", "lpush", "rpush", "ltrim", "sadd"}
+           "set", "del", "incr", "hset", "hdel", "lpush", "rpush", "ltrim", "sadd"}
 NOT_SUPPORTED = {"error": "endpoint is not supported by the Upstash Redis connector"}
 
 

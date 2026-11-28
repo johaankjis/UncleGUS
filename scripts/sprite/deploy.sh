@@ -26,7 +26,7 @@ tar -rf "$WORK/app.tar" -C "$WORK" DEPLOYED_SHA
 gzip -9 "$WORK/app.tar"
 ls -l "$WORK/app.tar.gz"
 
-for v in "$REDIS_GATEWAY" "$SOUL_NAME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}"; do
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}"; do
   case "$v" in *,*) echo "env value contains a comma (sprite exec --env is comma-separated): $v" >&2; exit 2 ;; esac
 done
 # Helper scripts come from the same commit as the app, not from the working tree.

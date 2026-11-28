@@ -8,16 +8,20 @@
 Standard library only (works before any pip install). Checks, in order:
   1. GET https://api.sprites.dev/v1/gateway/list answers (we are inside a Sprite,
      the gateway knows us) and lists an Upstash connector; prints its base URL.
-  2. Every Redis command spritesoul sends (HKEYS is emulated with HGETALL on the
-     connector, so HGETALL is checked instead), on throwaway keys
+  2. Every Redis command spritesoul's client sends in that wire, on throwaway keys
+     (on the connector: HKEYS is emulated with HGETALL, and HSETNX -- rejected by the
+     connector -- with an atomic claim `SET <hash>:claim:<field> <value> NX` + HSET, so
+     the claim is checked: first SET NX wins, a second cannot overwrite it)
      `spritesoul:preflight:<random>:*`, in the same wire format spritesoul uses
      (see "Wire" below), including a JSON value with quotes, spaces and unicode
      that must round-trip byte for byte. Proves read AND write (a Read Only
-     Upstash token fails here). The keys are deleted at the end (DEL, then read
-     back empty with GET / HLEN / LRANGE / SISMEMBER).
+     Upstash token fails here). The keys are deleted one by one at the end and read
+     back empty; leftover keys make the preflight FAIL (cleanup_ok).
+  Access: the connector's access policy must not be allow_all (summary access_ok);
+     the raw policy is printed so the name prefix can be checked.
   3. Informational: whether HKEYS and POST {gateway}/pipeline are allowed
      (spritesoul does not need either on the connector).
-Exit status 0 only if 1 and 2 pass. Prints a JSON summary on the last line.
+Exit status 0 only if 1 and 2 pass, cleanup_ok, and access_ok (when listed). Prints a JSON summary on the last line.
 No credentials are read or printed: the gateway injects them.
 
 Wire (same rule as spritesoul.UpstashRedis wire="auto"):
@@ -155,14 +159,20 @@ def main() -> int:
     print("== 2. every spritesoul command on throwaway keys (write + read)")
     base = f"spritesoul:preflight:{secrets.token_hex(6)}"
     s, n, h, li, st = (f"{base}:{x}" for x in ("s", "n", "h", "l", "set"))
+    claim = f"{h}:claim:1"
     value = json.dumps({"id": "évt 1/2", "text": "Pie, \"please\" & thanks % 100", "seq": 1},
                        ensure_ascii=False)
     steps = [
         (["SET", s, "ok"], "OK"),
         (["GET", s], "ok"),
         (["INCR", n], 1),
-        (["HSETNX", h, "1", value], 1),
-        (["HSETNX", h, "1", "other"], 0),
+        *([(["SET", claim, value, "NX"], "OK"),         # atomic write-once claim wins
+           (["SET", claim, "other", "NX"], None),       # a second claim cannot overwrite
+           (["GET", claim], value),                     # the winner's value is intact
+           (["HSET", h, "1", value], 1)]                # then the event lands in the hash
+          if wire == "path" else
+          [(["HSETNX", h, "1", value], 1),
+           (["HSETNX", h, "1", "other"], 0)]),
         (["HSET", h, "2", "x"], 1),
         (["HGET", h, "1"], value),
         (["HMGET", h, "1", "2"], [value, "x"]),
@@ -181,9 +191,10 @@ def main() -> int:
         for cmd, expected in steps:
             code, payload = redis(gateway, wire, *cmd)
             got = payload.get("result") if isinstance(payload, dict) else None
-            good = code == 200 and isinstance(payload, dict) and "error" not in payload
+            good = (code == 200 and isinstance(payload, dict) and "error" not in payload
+                    and "result" in payload)
             if cmd[0] == "HGETALL" and good:
-                flat = got if isinstance(got, list) else []
+                flat = got if isinstance(got, list) and len(got) % 2 == 0 else []
                 good = dict(zip(flat[::2], flat[1::2])) == {"1": value, "2": "x"} or got == {"1": value, "2": "x"}
             elif good:
                 good = got == expected
@@ -193,13 +204,16 @@ def main() -> int:
             print(f"   {'ok ' if good else 'FAIL'} {cmd[0]:<9} -> HTTP {code} {shown!r}")
             ok_all &= good
     finally:
-        code, payload = redis(gateway, wire, "DEL", s, n, h, li, st)
-        print(f"   cleanup DEL -> HTTP {code} {payload!r}")
+        for k in (s, n, h, li, st, claim):          # one key per DEL: no multi-key assumptions
+            code, payload = redis(gateway, wire, "DEL", k)
+            print(f"   cleanup DEL {k.rsplit(':', 1)[-1] if k != claim else 'claim'} -> HTTP {code} {payload!r}")
         left = []
         for k, probe, empty in ((s, ["GET", s], None), (n, ["GET", n], None), (h, ["HLEN", h], 0),
-                                (li, ["LRANGE", li, "0", "-1"], []), (st, ["SISMEMBER", st, "R1"], 0)):
+                                (li, ["LRANGE", li, "0", "-1"], []), (st, ["SISMEMBER", st, "R1"], 0),
+                                (claim, ["GET", claim], None)):
             code, payload = redis(gateway, wire, *probe)
-            if not (code == 200 and isinstance(payload, dict) and payload.get("result") == empty):
+            if not (code == 200 and isinstance(payload, dict) and "result" in payload
+                    and payload["result"] == empty):
                 left.append(k)
         summary["cleanup_ok"] = not left
         if left:
@@ -210,7 +224,12 @@ def main() -> int:
         print("   A 403 'not supported' names a command the connector does not allow;")
         print("   a write failing alone means the connector holds a Read Only token (needs STANDARD).")
 
-    print("== 3. informational: HKEYS and /pipeline (spritesoul avoids both on the connector)")
+    print("== 3. informational: HSETNX, HKEYS and /pipeline (spritesoul avoids all three on the connector)")
+    code, payload = redis(gateway, wire, "HSETNX", f"{base}:nx-probe", "1", "x")
+    summary["hsetnx_supported"] = code == 200 and isinstance(payload, dict) and "result" in payload
+    print(f"   HSETNX    -> HTTP {code} {payload!r}")
+    if summary["hsetnx_supported"]:
+        redis(gateway, wire, "DEL", f"{base}:nx-probe")
     code, payload = redis(gateway, wire, "HKEYS", h)
     summary["hkeys_supported"] = code == 200 and isinstance(payload, dict) and "result" in payload
     print(f"   HKEYS     -> HTTP {code} {payload!r}")
@@ -221,9 +240,14 @@ def main() -> int:
     summary["pipeline_supported"] = pipeline_ok
     print(f"   /pipeline -> HTTP {code} {payload!r}")
 
-    summary["ok"] = bool(ok_all)
+    policies = summary.get("access_policy")
+    summary["access_ok"] = None if policies is None else bool(policies) and not any(
+        isinstance(p, dict) and p.get("allow_all") for p in policies)
+    if summary["access_ok"] is False:
+        print("   FAIL: the connector is open to every Sprite (allow_all); set the uncle- name prefix")
+    summary["ok"] = bool(ok_all and summary["cleanup_ok"] and summary["access_ok"] is not False)
     print(json.dumps(summary))
-    return 0 if ok_all else 1
+    return 0 if summary["ok"] else 1
 
 
 if __name__ == "__main__":

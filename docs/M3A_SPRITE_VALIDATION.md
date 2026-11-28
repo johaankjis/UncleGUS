@@ -56,7 +56,8 @@ sprite use uncle-gus-m3a
 # G3a: preflight the connector FROM INSIDE the Sprite (stdlib only, no deploy needed)
 sprite file push -s uncle-gus-m3a scripts/sprite/preflight_gateway.py /home/sprite/preflight_gateway.py
 sprite exec -s uncle-gus-m3a -- python3 /home/sprite/preflight_gateway.py
-#   -> must end with {"ok": true, "gateway": "<URL>", "wire": "path", ...}
+#   -> must end with {"ok": true, "gateway": "<URL>", "wire": "path", "cleanup_ok": true, "access_ok": true, ...}
+#   STOP unless ok is true AND the printed access policy shows the uncle- name prefix.
 #   It checks: the Sprite can see the connector (and prints its access policy), then runs
 #   every Redis command spritesoul sends on throwaway keys in the connector's path-style
 #   wire (write + read, a JSON value must round-trip exactly), then deletes them.
@@ -154,11 +155,16 @@ with `["SET", ...]`) and to `/pipeline`. Read-only probes on missing keys then s
 * A POST body is appended as the last argument (`POST {gw}/hmget/<key>` body `1` = `HMGET key 1`).
 * Allowed: get exists lrange hget hmget hlen hgetall hexists sismember smembers scard llen lindex
   mget ttl zrange ping. Rejected: hkeys hvals hscan hstrlen strlen type scan keys dbsize info.
-* Writes were not probed (that would write); the new preflight checks each write spritesoul uses.
+* Writes, from the G3 preflight: set incr hset hdel del lpush rpush ltrim sadd work; **hsetnx is
+  rejected (403)**. spritesoul's write-once events depend on HSETNX.
+* `SET <key> <value> NX` works atomically (throwaway key: first claim `OK`, second `null`, value
+  unchanged, deleted afterwards), with `NX` sent as the request body.
 
 So spritesoul's `UpstashRedis` gained `wire="path"` (auto-selected for gateway URLs): keys and
-arguments in the path, the last argument of 2+ in the body, one command per request, and HKEYS
-emulated with HGETALL. The JSON wire is unchanged for direct Upstash URLs.
+arguments in the path, the last argument of 2+ in the body, one command per request, HKEYS
+emulated with HGETALL, and HSETNX emulated with an atomic claim key
+(`SET soul:<name>:events:claim:<seq> <event> NX`, then HSET; a lost claim repairs the hash with
+the winner's value). The JSON wire is unchanged for direct Upstash URLs.
 
 ## Sources
 
