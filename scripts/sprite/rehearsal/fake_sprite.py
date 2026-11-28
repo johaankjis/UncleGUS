@@ -2,7 +2,8 @@
 """REHEARSAL ONLY: a fake `sprite` CLI so validate_m3a.py can be dry-run on one machine.
 
     export FAKE_SPRITE_ROOT=$(mktemp -d)
-    fake_sprite.py setup [--no-pipeline]      # fake Upstash + Gus on 127.0.0.1:8080
+    fake_sprite.py setup [--no-pipeline | --connector]   # fake Upstash + Gus on 127.0.0.1:8080
+    (--connector: path-style Fly connector emulation at a /v1/gateway/ URL)
     validate_m3a.py --sprite-bin scripts/sprite/rehearsal/fake_sprite.py ... --yes-real-restore
     fake_sprite.py teardown
 
@@ -57,7 +58,7 @@ def _wait_http(url: str, tries: int = 100) -> None:
 
 def start_gus() -> None:
     c = cfg()
-    env = dict(os.environ, MOCK_CONNECTORS="0", REDIS_GATEWAY=GATEWAY, SOUL_NAME=c["soul"],
+    env = dict(os.environ, MOCK_CONNECTORS="0", REDIS_GATEWAY=c.get("gateway", GATEWAY), SOUL_NAME=c["soul"],
                GUS_HOME=str(HOME / ".gus"), REDIS_PIPELINE=c.get("pipeline", "auto"),
                GUS_GROGGY_S="0")
     env.pop("OLLAMA_GATEWAY", None)
@@ -90,14 +91,15 @@ def setup(args: list[str]) -> None:
     (HOME / "uncle-gus" / "DEPLOYED_SHA").write_text(sha + "\n")
     shutil.copy(REPO / "scripts/sprite/soul_inspect.py", HOME / "soul_inspect.py")
     soul = f"gus_rehearsal_{int(time.time())}"
-    CFG.write_text(json.dumps({"soul": soul, "pipeline": "auto", "n": 0}))
+    gateway = GATEWAY + ("/v1/gateway/upstash/rehearsal" if "--connector" in args else "")
+    CFG.write_text(json.dumps({"soul": soul, "pipeline": "auto", "n": 0, "gateway": gateway}))
     up = subprocess.Popen([str(REPO / ".venv/bin/python"), str(Path(__file__).with_name("fake_upstash.py")),
                            "--port", str(UP_PORT), "--data", str(ROOT / "upstash.json"), *args],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     (ROOT / "upstash.pid").write_text(str(up.pid))
     time.sleep(0.5)
     start_gus()
-    print(json.dumps({"soul": soul, "gateway": GATEWAY, "root": str(ROOT)}))
+    print(json.dumps({"soul": soul, "gateway": gateway, "root": str(ROOT)}))
 
 
 def teardown() -> None:

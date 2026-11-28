@@ -3,17 +3,29 @@
 
     python3 preflight_gateway.py                 # discover the connector, probe it
     python3 preflight_gateway.py --gateway URL   # probe a known gateway URL
+    python3 preflight_gateway.py --gateway URL --wire json   # force a wire (default auto)
 
 Standard library only (works before any pip install). Checks, in order:
   1. GET https://api.sprites.dev/v1/gateway/list answers (we are inside a Sprite,
      the gateway knows us) and lists an Upstash connector; prints its base URL.
-  2. Single-command REST through the gateway: SET (with 300 s expiry), GET, DEL on
-     a throwaway key `spritesoul:preflight:<random>` -- proves read AND write
-     (a Read Only Upstash token fails here).
-  3. Whether POST {gateway}/pipeline is proxied (spritesoul's UpstashRedis
-     pipeline="auto" decides the same way; this just reports it up front).
+  2. Every Redis command spritesoul sends (HKEYS is emulated with HGETALL on the
+     connector, so HGETALL is checked instead), on throwaway keys
+     `spritesoul:preflight:<random>:*`, in the same wire format spritesoul uses
+     (see "Wire" below), including a JSON value with quotes, spaces and unicode
+     that must round-trip byte for byte. Proves read AND write (a Read Only
+     Upstash token fails here). The keys are deleted at the end (DEL, then read
+     back empty with GET / HLEN / LRANGE / SISMEMBER).
+  3. Informational: whether HKEYS and POST {gateway}/pipeline are allowed
+     (spritesoul does not need either on the connector).
 Exit status 0 only if 1 and 2 pass. Prints a JSON summary on the last line.
 No credentials are read or printed: the gateway injects them.
+
+Wire (same rule as spritesoul.UpstashRedis wire="auto"):
+  * path (a /v1/gateway/ URL, i.e. the Fly connector): POST {gw}/<cmd lowercase>/<arg>/...
+    with every argument but the last percent-encoded in the path; with 2+ arguments the
+    last one is the raw request body (Upstash appends the body as the last argument).
+    The connector rejects the JSON wire (POST {gw}/ and /pipeline) and HKEYS (403).
+  * json (a direct Upstash URL): POST {gw}/ with body ["CMD", ...].
 """
 
 from __future__ import annotations
@@ -23,15 +35,16 @@ import json
 import secrets
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 LIST_URL = "https://api.sprites.dev/v1/gateway/list"
 
 
-def http(method: str, url: str, body=None, timeout: float = 10.0):
-    data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"} if data else {})
+def http(method: str, url: str, body: bytes | None = None, ctype: str | None = None,
+         timeout: float = 10.0):
+    req = urllib.request.Request(url, data=body, method=method,
+                                 headers={"Content-Type": ctype} if ctype else {})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
@@ -44,6 +57,24 @@ def http(method: str, url: str, body=None, timeout: float = 10.0):
         return status, json.loads(raw.decode() or "null")
     except ValueError:
         return status, raw.decode(errors="replace")[:500]
+
+
+def wire_for(gateway: str, forced: str) -> str:
+    if forced != "auto":
+        return forced
+    return "path" if "/v1/gateway/" in urllib.parse.urlsplit(gateway).path else "json"
+
+
+def redis(gateway: str, wire: str, *cmd):
+    """One Redis command -> (http status, payload)."""
+    if wire == "json":
+        return http("POST", gateway + "/", json.dumps(list(cmd)).encode(), "application/json")
+    name, args = str(cmd[0]).lower(), [str(a) for a in cmd[1:]]
+    body = None
+    if len(args) >= 2:
+        args, body = args[:-1], args[-1].encode("utf-8")
+    path = "/".join([name] + [urllib.parse.quote(a, safe="") for a in args])
+    return http("POST", f"{gateway}/{path}", body, "text/plain; charset=utf-8" if body is not None else None)
 
 
 def find_upstash(listing) -> list[str]:
@@ -60,11 +91,12 @@ def find_upstash(listing) -> list[str]:
             scalars = {k: v for k, v in node.items() if isinstance(v, (str, int, float, bool))}
             if "upstash" in json.dumps(scalars).lower():
                 url = node.get("gateway_base_url")
-                if not (isinstance(url, str) and url.startswith("http")):
+                if not (isinstance(url, str) and url.startswith(("http://", "https://"))):
                     url = next((v for v in scalars.values()
-                                if isinstance(v, str) and v.startswith("http") and "/v1/gateway/" in v),
+                                if isinstance(v, str) and v.startswith(("http://", "https://"))
+                                and "/v1/gateway/" in v),
                                None)
-                if isinstance(url, str) and url.startswith("http"):
+                if isinstance(url, str) and url.startswith(("http://", "https://")):
                     found.append(url)
             for v in node.values():
                 if isinstance(v, (dict, list)):
@@ -77,9 +109,17 @@ def find_upstash(listing) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+def access_policies(listing) -> list:
+    """The access_policy of each configured Upstash connection (informational)."""
+    conns = listing.get("connections", []) if isinstance(listing, dict) else []
+    return [c.get("access_policy") for c in conns
+            if isinstance(c, dict) and c.get("provider") == "upstash"]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--gateway", help="Upstash gateway base URL (skip discovery)")
+    ap.add_argument("--wire", choices=("auto", "path", "json"), default="auto")
     args = ap.parse_args()
     summary: dict = {"ok": False}
 
@@ -96,8 +136,8 @@ def main() -> int:
             print("   (401 means this is not running inside a Sprite, or the Sprite has no access)")
             print(json.dumps(summary))
             return 1
-        print(json.dumps(listing, indent=2)[:4000])
         hits = find_upstash(listing)
+        summary["access_policy"] = access_policies(listing)
         if not hits:
             print("   FAIL: no configured Upstash connector visible to this Sprite.")
             print("   Check the connector exists and its access policy matches this Sprite's name.")
@@ -106,40 +146,84 @@ def main() -> int:
         gateway = hits[0]
         if len(hits) > 1:
             print(f"   note: {len(hits)} Upstash connectors visible; using the first. Pass --gateway to choose.")
+        print(f"   access policy: {summary['access_policy']}")
     gateway = gateway.rstrip("/")
-    summary["gateway"] = gateway
-    print(f"   Upstash gateway: {gateway}")
+    wire = wire_for(gateway, args.wire)
+    summary["gateway"], summary["wire"] = gateway, wire
+    print(f"   Upstash gateway: {gateway}  (wire: {wire})")
 
-    print("== 2. single-command REST (write + read)")
-    key = f"spritesoul:preflight:{secrets.token_hex(6)}"
+    print("== 2. every spritesoul command on throwaway keys (write + read)")
+    base = f"spritesoul:preflight:{secrets.token_hex(6)}"
+    s, n, h, li, st = (f"{base}:{x}" for x in ("s", "n", "h", "l", "set"))
+    value = json.dumps({"id": "évt 1/2", "text": "Pie, \"please\" & thanks % 100", "seq": 1},
+                       ensure_ascii=False)
     steps = [
-        (["SET", key, "ok", "EX", "300"], "OK"),
-        (["GET", key], "ok"),
-        (["DEL", key], 1),
+        (["SET", s, "ok"], "OK"),
+        (["GET", s], "ok"),
+        (["INCR", n], 1),
+        (["HSETNX", h, "1", value], 1),
+        (["HSETNX", h, "1", "other"], 0),
+        (["HSET", h, "2", "x"], 1),
+        (["HGET", h, "1"], value),
+        (["HMGET", h, "1", "2"], [value, "x"]),
+        (["HGETALL", h], None),            # checked below (field order is not guaranteed)
+        (["HLEN", h], 2),
+        (["HDEL", h, "2"], 1),
+        (["LPUSH", li, "lesson one"], 1),
+        (["RPUSH", li, value], 2),
+        (["LTRIM", li, "0", "9"], "OK"),
+        (["LRANGE", li, "0", "-1"], ["lesson one", value]),
+        (["SADD", st, "R1"], 1),
+        (["SISMEMBER", st, "R1"], 1),
     ]
-    single_ok = True
-    for cmd, expected in steps:
-        st, payload = http("POST", gateway + "/", cmd)
-        got = payload.get("result") if isinstance(payload, dict) else None
-        good = st == 200 and isinstance(payload, dict) and "error" not in payload and got == expected
-        print(f"   {'ok ' if good else 'FAIL'} {cmd[0]:<4} -> HTTP {st} {payload!r}")
-        single_ok &= good
-    summary["single_command_ok"] = single_ok
-    if not single_ok:
-        print("   Writes need the Upstash STANDARD REST token in the connector (not Read Only).")
+    results, ok_all = {}, True
+    try:
+        for cmd, expected in steps:
+            code, payload = redis(gateway, wire, *cmd)
+            got = payload.get("result") if isinstance(payload, dict) else None
+            good = code == 200 and isinstance(payload, dict) and "error" not in payload
+            if cmd[0] == "HGETALL" and good:
+                flat = got if isinstance(got, list) else []
+                good = dict(zip(flat[::2], flat[1::2])) == {"1": value, "2": "x"} or got == {"1": value, "2": "x"}
+            elif good:
+                good = got == expected
+            results[cmd[0] if cmd[0] not in results else f"{cmd[0]}#2"] = good
+            shown = payload if not isinstance(payload, dict) or len(json.dumps(payload)) < 200 \
+                else {"result": "<long value>"}
+            print(f"   {'ok ' if good else 'FAIL'} {cmd[0]:<9} -> HTTP {code} {shown!r}")
+            ok_all &= good
+    finally:
+        code, payload = redis(gateway, wire, "DEL", s, n, h, li, st)
+        print(f"   cleanup DEL -> HTTP {code} {payload!r}")
+        left = []
+        for k, probe, empty in ((s, ["GET", s], None), (n, ["GET", n], None), (h, ["HLEN", h], 0),
+                                (li, ["LRANGE", li, "0", "-1"], []), (st, ["SISMEMBER", st, "R1"], 0)):
+            code, payload = redis(gateway, wire, *probe)
+            if not (code == 200 and isinstance(payload, dict) and payload.get("result") == empty):
+                left.append(k)
+        summary["cleanup_ok"] = not left
+        if left:
+            print(f"   WARNING: throwaway keys may remain: {left}")
+    summary["commands"] = results
+    summary["single_command_ok"] = ok_all
+    if not ok_all:
+        print("   A 403 'not supported' names a command the connector does not allow;")
+        print("   a write failing alone means the connector holds a Read Only token (needs STANDARD).")
 
-    print("== 3. /pipeline support (informational)")
-    st, payload = http("POST", gateway + "/pipeline", [["GET", "spritesoul:pipeline-probe"]])
-    pipeline_ok = (st == 200 and isinstance(payload, list) and len(payload) == 1
+    print("== 3. informational: HKEYS and /pipeline (spritesoul avoids both on the connector)")
+    code, payload = redis(gateway, wire, "HKEYS", h)
+    summary["hkeys_supported"] = code == 200 and isinstance(payload, dict) and "result" in payload
+    print(f"   HKEYS     -> HTTP {code} {payload!r}")
+    code, payload = http("POST", gateway + "/pipeline",
+                         json.dumps([["GET", "spritesoul:pipeline-probe"]]).encode(), "application/json")
+    pipeline_ok = (code == 200 and isinstance(payload, list) and len(payload) == 1
                    and isinstance(payload[0], dict) and "result" in payload[0])
     summary["pipeline_supported"] = pipeline_ok
-    summary["pipeline_probe"] = {"status": st, "payload": payload if isinstance(payload, (list, dict)) else str(payload)}
-    print(f"   /pipeline -> HTTP {st} {payload!r}")
-    print(f"   => {'pipelines proxied' if pipeline_ok else 'NOT proxied: use REDIS_PIPELINE=off (auto detects this too)'}")
+    print(f"   /pipeline -> HTTP {code} {payload!r}")
 
-    summary["ok"] = bool(single_ok)
+    summary["ok"] = bool(ok_all)
     print(json.dumps(summary))
-    return 0 if single_ok else 1
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":

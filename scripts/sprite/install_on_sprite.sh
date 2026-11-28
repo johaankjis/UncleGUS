@@ -3,7 +3,7 @@
 # Uncle Gus from /home/sprite/uncle-gus.tgz and (re)registers the `gus` service.
 #
 # Required env: REDIS_GATEWAY, SOUL_NAME
-# Optional env: REDIS_PIPELINE (auto|on|off, default auto), OLLAMA_GATEWAY, GUS_MODEL,
+# Optional env: REDIS_WIRE (auto|path|json, default auto), REDIS_PIPELINE (auto|on|off, default auto), OLLAMA_GATEWAY, GUS_MODEL,
 #               GUS_HOME (default /home/sprite/.gus), APP_DIR (default /home/sprite/uncle-gus),
 #               GUS_RESET=1 to wipe GUS_HOME first (use with a NEW SOUL_NAME: a fresh body)
 set -euo pipefail
@@ -42,7 +42,7 @@ if [ "${GUS_RESET:-0}" = "1" ]; then
   rm -rf "$GUS_HOME"
 fi
 mkdir -p "$GUS_HOME"
-ENV="MOCK_CONNECTORS=0,REDIS_GATEWAY=${REDIS_GATEWAY},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
+ENV="MOCK_CONNECTORS=0,REDIS_GATEWAY=${REDIS_GATEWAY},REDIS_WIRE=${REDIS_WIRE:-auto},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
 ENV="${ENV},SOUL_NAME=${SOUL_NAME},GUS_HOME=${GUS_HOME}"
 if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENV="${ENV},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
 sprite-env services delete gus >/dev/null 2>&1 || true

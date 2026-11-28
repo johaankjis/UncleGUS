@@ -56,9 +56,11 @@ sprite use uncle-gus-m3a
 # G3a: preflight the connector FROM INSIDE the Sprite (stdlib only, no deploy needed)
 sprite file push -s uncle-gus-m3a scripts/sprite/preflight_gateway.py /home/sprite/preflight_gateway.py
 sprite exec -s uncle-gus-m3a -- python3 /home/sprite/preflight_gateway.py
-#   -> must end with {"ok": true, "gateway": "<URL>", "pipeline_supported": ...}
-#   It checks: the Sprite can see the connector, SET/GET/DEL work (standard token),
-#   and whether /pipeline is proxied (UNKNOWN in the docs; REDIS_PIPELINE=auto handles both).
+#   -> must end with {"ok": true, "gateway": "<URL>", "wire": "path", ...}
+#   It checks: the Sprite can see the connector (and prints its access policy), then runs
+#   every Redis command spritesoul sends on throwaway keys in the connector's path-style
+#   wire (write + read, a JSON value must round-trip exactly), then deletes them.
+#   HKEYS and /pipeline are reported for information only (the connector rejects both).
 export REDIS_GATEWAY="<gateway URL printed above>"
 
 # G3b: deploy one exact commit (no git push needed: git archive + sprite file push)
@@ -94,7 +96,8 @@ What `validate_m3a.py --yes-real-restore` does and asserts:
 |---|---|
 | `MOCK_CONNECTORS` | `0` |
 | `REDIS_GATEWAY` | Upstash connector gateway URL (from preflight / connector usage snippet) |
-| `REDIS_PIPELINE` | `auto` (probes `/pipeline` once; falls back to one command per request) |
+| `REDIS_WIRE` | `auto`: path-style commands for a `/v1/gateway/` URL (the Fly connector), the JSON wire for a direct Upstash URL. `path` / `json` force one |
+| `REDIS_PIPELINE` | `auto`; JSON wire only (probes `/pipeline` once, falls back to one command per request). The path wire always sends one command per request |
 | `SOUL_NAME` | fresh per run, e.g. `gus_m3a_202611281900` |
 | `GUS_HOME` | `/home/sprite/.gus` (inside the checkpoint: this is what rolls back) |
 | `OLLAMA_GATEWAY`, `GUS_MODEL` | optional; unset = canned replies (enough for M3A) |
@@ -111,8 +114,10 @@ is for the demo video later (M5).
 |---|---|
 | preflight `list_status` 401 | Not inside a Sprite, or the Sprite cannot reach the gateway. Run via `sprite exec`. |
 | preflight: no Upstash connector | Access policy prefix must match the Sprite name (`uncle-`). |
-| preflight: SET fails | Connector uses the Read Only token; replace with the standard token (new connector if needed). |
-| `degraded: true` after deploy | `sprite exec -- tail -n 50 /.sprite/logs/services/gus.log`; rerun preflight; try `REDIS_PIPELINE=off`. |
+| preflight: writes fail, reads pass | Connector uses the Read Only token; replace with the standard token (new connector if needed). |
+| preflight: 403 `endpoint is not supported by the Upstash Redis connector` | That command (or the JSON wire) is not on the connector's allow-list. Check the preflight ran with `wire: path`. If a command spritesoul needs is rejected, stop: it needs a client change. |
+| preflight: `access policy` shows `allow_all: true` | Any Sprite in the org can use the database. Turn off "Allow all sprites" and set the `uncle-` name prefix in the connector settings. |
+| `degraded: true` after deploy | `sprite exec -- tail -n 50 /.sprite/logs/services/gus.log` (the SoulUnavailable message carries the gateway's error text); rerun preflight. |
 | restore wait times out | `sprite exec -- sprite-env services list`; `sprite-env services restart gus`; read the log. |
 | a proof FAILs | Evidence file has the full transcript. Do NOT re-run on the same soul: redeploy with a new `SOUL_NAME` **and `GUS_RESET=1`** (wipes the Sprite's old local journal, so the new soul boots NEWBORN instead of resyncing the old run). |
 | start over | `sprite restore <first checkpoint>` or destroy and recreate the Sprite; old souls in Upstash are harmless (`soul:<old name>:*`). |
@@ -126,15 +131,34 @@ Cleanup after validation (approval required): `sprite destroy -s uncle-gus-m3a`;
 
 ```bash
 export FAKE_SPRITE_ROOT=$(mktemp -d)
-SETUP=$(.venv/bin/python scripts/sprite/rehearsal/fake_sprite.py setup --no-pipeline)
+SETUP=$(.venv/bin/python scripts/sprite/rehearsal/fake_sprite.py setup --connector)   # or --no-pipeline, or nothing
+GW=$(echo "$SETUP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["gateway"])')
 .venv/bin/python scripts/sprite/validate_m3a.py --sprite-bin scripts/sprite/rehearsal/fake_sprite.py \
    --sprite rehearsal --soul "$(echo "$SETUP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["soul"])')" \
-   --gateway http://127.0.0.1:18790 --poll-s 0.5 --evidence "$FAKE_SPRITE_ROOT/evidence.md" --yes-real-restore
+   --gateway "$GW" --poll-s 0.5 --evidence "$FAKE_SPRITE_ROOT/evidence.md" --yes-real-restore
 .venv/bin/python scripts/sprite/rehearsal/fake_sprite.py teardown
 ```
 
-Expected: P1 **FAILS by design** (no `*.sprites.app` URL), P2-P8 pass. `--no-pipeline` makes the fake
-Upstash reject `/pipeline`, as the real gateway might.
+Expected: P1 **FAILS by design** (no `*.sprites.app` URL), P2-P8 pass. `--connector` emulates the real
+Fly connector as observed on 2026-11-28 (path-style lowercase commands under a `/v1/gateway/` URL, the
+POST body appended as the last argument, an allow-list without HKEYS, 403 for the JSON wire and
+`/pipeline`). `--no-pipeline` is a direct Upstash that rejects `/pipeline`; no flag is direct Upstash.
+
+## 7. Connector findings (real connector, 2026-11-28)
+
+The first G3 preflight on `uncle-gus-m3a` failed: the connector answered HTTP 403
+`endpoint is not supported by the Upstash Redis connector` to Upstash's JSON wire (`POST {gw}/`
+with `["SET", ...]`) and to `/pipeline`. Read-only probes on missing keys then showed:
+
+* Path-style works: `GET|POST {gw}/get/<key>` -> `{"result": null}`; the command must be lowercase.
+* A POST body is appended as the last argument (`POST {gw}/hmget/<key>` body `1` = `HMGET key 1`).
+* Allowed: get exists lrange hget hmget hlen hgetall hexists sismember smembers scard llen lindex
+  mget ttl zrange ping. Rejected: hkeys hvals hscan hstrlen strlen type scan keys dbsize info.
+* Writes were not probed (that would write); the new preflight checks each write spritesoul uses.
+
+So spritesoul's `UpstashRedis` gained `wire="path"` (auto-selected for gateway URLs): keys and
+arguments in the path, the last argument of 2+ in the body, one command per request, and HKEYS
+emulated with HGETALL. The JSON wire is unchanged for direct Upstash URLs.
 
 ## Sources
 

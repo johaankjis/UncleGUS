@@ -7,7 +7,7 @@
 # Does NOT create the Sprite (do that explicitly: `sprite create --skip-console <name>`).
 # Ships the code with `git archive` + `sprite file push` (no git push needed); the
 # tarball carries DEPLOYED_SHA so the Sprite can report exactly what runs.
-# Optional env: REDIS_PIPELINE (auto|on|off), OLLAMA_GATEWAY, GUS_MODEL, SPRITE_BIN,
+# Optional env: REDIS_WIRE (auto|path|json), REDIS_PIPELINE (auto|on|off), OLLAMA_GATEWAY, GUS_MODEL, SPRITE_BIN,
 #               GUS_RESET=1 (wipe the Sprite's local journal first; pair with a NEW SOUL_NAME).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -45,7 +45,7 @@ echo "== push"
 "$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/soul_inspect.py" /home/sprite/soul_inspect.py
 
 echo "== install + register service"
-ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_PIPELINE=${REDIS_PIPELINE:-auto},GUS_RESET=${GUS_RESET:-0}"
+ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_WIRE=${REDIS_WIRE:-auto},REDIS_PIPELINE=${REDIS_PIPELINE:-auto},GUS_RESET=${GUS_RESET:-0}"
 if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENVS="${ENVS},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
 "$SPRITE_BIN" exec -s "$SPRITE" --no-stdin --env "$ENVS" -- bash /home/sprite/install_on_sprite.sh
 echo "deployed $SHA to $SPRITE (soul: $SOUL_NAME)"

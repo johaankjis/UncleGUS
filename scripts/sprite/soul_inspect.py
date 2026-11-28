@@ -7,7 +7,10 @@ Prints one JSON object:
   local:    seqs + ids from <home>/journal.jsonl, the synced watermark
   external: seq key, event seqs + ids + kinds (soul:<name>:events), restores, lessons
 External memory is read through the Sprites gateway with single-command REST calls
-(read-only commands: GET HKEYS HMGET LRANGE). Standard library only.
+(read-only commands: GET HGETALL LRANGE). Standard library only. Wire as in
+spritesoul.UpstashRedis wire="auto": path-style (POST {gw}/<cmd>/<arg>/...) for a
+/v1/gateway/ URL (the Fly connector rejects the JSON wire and HKEYS), else the JSON
+wire (POST {gw}/ with ["CMD", ...]); --wire overrides.
 """
 
 from __future__ import annotations
@@ -16,13 +19,31 @@ import argparse
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
+WIRE = "auto"
+
+
+def wire_for(gateway: str) -> str:
+    if WIRE != "auto":
+        return WIRE
+    return "path" if "/v1/gateway/" in urllib.parse.urlsplit(gateway).path else "json"
+
+
 def cmd(gateway: str, *args):
-    req = urllib.request.Request(gateway.rstrip("/") + "/", data=json.dumps(list(args)).encode(),
-                                 method="POST", headers={"Content-Type": "application/json"})
+    gateway = gateway.rstrip("/")
+    if wire_for(gateway) == "json":
+        url, data, ctype = gateway + "/", json.dumps(list(args)).encode(), "application/json"
+    else:  # read-only commands here have at most 3 args; keys stay in the path
+        parts, data, ctype = [str(a) for a in args[1:]], None, None
+        if len(parts) >= 2:
+            parts, data, ctype = parts[:-1], parts[-1].encode(), "text/plain; charset=utf-8"
+        url = "/".join([gateway, str(args[0]).lower()] + [urllib.parse.quote(a, safe="") for a in parts])
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": ctype} if ctype else {})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             payload = json.loads(r.read().decode())
@@ -54,16 +75,16 @@ def local_view(home: Path) -> dict:
 
 def external_view(gateway: str, soul: str) -> dict:
     k = f"soul:{soul}:"
-    seqs = sorted(int(s) for s in (cmd(gateway, "HKEYS", k + "events") or []))
+    flat = cmd(gateway, "HGETALL", k + "events") or []
+    pairs = flat.items() if isinstance(flat, dict) else zip(flat[::2], flat[1::2])
     events = []
-    if seqs:
-        vals = cmd(gateway, "HMGET", k + "events", *[str(s) for s in seqs])
-        for s, raw in zip(seqs, vals):
-            try:
-                ev = json.loads(raw)
-                events.append({"seq": s, "id": ev["id"], "kind": ev["kind"]})
-            except (ValueError, KeyError, TypeError):
-                events.append({"seq": s, "id": None, "kind": "?"})
+    for s, raw in sorted(((int(f), v) for f, v in pairs), key=lambda p: p[0]):
+        try:
+            ev = json.loads(raw)
+            events.append({"seq": s, "id": ev["id"], "kind": ev["kind"]})
+        except (ValueError, KeyError, TypeError):
+            events.append({"seq": s, "id": None, "kind": "?"})
+    seqs = [e["seq"] for e in events]
     restores = [json.loads(r) for r in (cmd(gateway, "LRANGE", k + "restores", "0", "-1") or [])]
     return {
         "seq_key": cmd(gateway, "GET", k + "seq"),
@@ -81,7 +102,10 @@ def main() -> int:
     ap.add_argument("--gateway", required=True)
     ap.add_argument("--soul", required=True)
     ap.add_argument("--home", default=str(Path.home() / ".gus"))
+    ap.add_argument("--wire", choices=("auto", "path", "json"), default="auto")
     a = ap.parse_args()
+    global WIRE
+    WIRE = a.wire
     print(json.dumps({"soul": a.soul, "local": local_view(Path(a.home)),
                       "external": external_view(a.gateway, a.soul)}))
     return 0
