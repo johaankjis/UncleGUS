@@ -1,0 +1,395 @@
+"""External memory stores: an in-memory FakeRedis and an Upstash REST client.
+
+Both implement the same two-call interface consumed by ``Soul``::
+
+    execute(cmd: list) -> Any
+    pipeline(cmds: list[list]) -> list[Any]
+
+with Redis command semantics for at least: GET SET INCR DEL HSET HSETNX HGET
+HMGET HKEYS HLEN HDEL LPUSH RPUSH LRANGE LTRIM SADD SISMEMBER.
+
+Every failure mode -- network error, timeout, HTTP non-200, ``{"error": ...}``
+-- raises :class:`SoulUnavailable`. Nothing here ever returns a half-success.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import httpx
+
+
+class SoulUnavailable(Exception):
+    """The external memory store could not be reached or rejected a command."""
+
+
+class _WrongType(Exception):
+    """Internal: wrong value type for a command; surfaced as SoulUnavailable."""
+
+
+def _int_arg(v, what: str) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise SoulUnavailable(f"{what} must be an integer") from None
+
+
+class FakeRedis:
+    """In-memory Redis-ish store for tests and offline demos.
+
+    ``path=`` persists the whole keyspace to a JSON file after every applied
+    command, so a brand-new ``FakeRedis(path=...)`` reconstructs the same
+    memory -- a stand-in for "Redis outside the checkpoint". Keep the file
+    OUTSIDE the Soul's ``local_dir`` or it would roll back with the machine.
+
+    Failure injection (for crash-window tests):
+
+    * ``fail_after=n`` -- the first ``n`` commands succeed, then every command
+      raises ``SoulUnavailable``. ``n`` counts *commands*: every command inside
+      a pipeline counts on its own, so a failure can strike between any two
+      commands, with the earlier commands already applied (a realistic torn
+      pipeline).
+    * ``fail_when=fn`` -- raises as soon as ``fn(commands_applied_so_far)``
+      is true.
+    * ``clear_failures()`` removes the injection; the store works again.
+
+    ``calls`` reports how many commands have been applied, so tests can aim
+    the injection at an exact command index (``store.fail_after =
+    store.calls + k``).
+    """
+
+    def __init__(self, path=None, *, fail_after=None, fail_when=None):
+        self.path = Path(path) if path is not None else None
+        self.fail_after = fail_after
+        self.fail_when = fail_when
+        self._data: dict = {}
+        self._calls = 0
+        if self.path is not None and self.path.exists():
+            self._load()
+
+    # -- store interface ----------------------------------------------------
+
+    @property
+    def calls(self) -> int:
+        return self._calls
+
+    def clear_failures(self) -> None:
+        self.fail_after = None
+        self.fail_when = None
+
+    def execute(self, cmd):
+        return self._run(list(cmd))
+
+    def pipeline(self, cmds):
+        out = []
+        for cmd in cmds:
+            out.append(self._run(list(cmd)))
+        return out
+
+    # -- internals -----------------------------------------------------------
+
+    def _run(self, cmd):
+        self._guard()
+        try:
+            result = self._apply(cmd)
+        except _WrongType as e:
+            raise SoulUnavailable(f"WRONGTYPE: {e}") from None
+        self._calls += 1
+        if self.path is not None:
+            self._save()
+        return result
+
+    def _guard(self) -> None:
+        if self.fail_after is not None and self._calls >= self.fail_after:
+            raise SoulUnavailable(
+                f"injected store failure: dead after {self.fail_after} commands"
+            )
+        if self.fail_when is not None and self.fail_when(self._calls):
+            raise SoulUnavailable(
+                f"injected store failure at command #{self._calls}"
+            )
+
+    def _apply(self, cmd):
+        if not cmd or not isinstance(cmd[0], str):
+            raise SoulUnavailable("invalid command")
+        op = cmd[0].upper()
+        a = cmd[1:]
+        try:
+            return self._dispatch(op, a)
+        except IndexError:
+            raise SoulUnavailable(f"wrong number of arguments for {op}") from None
+
+    # -- command implementations ----------------------------------------------
+
+    def _dispatch(self, op, a):
+        if op == "GET":
+            return self._as_str(self._key(a[0]))
+        if op == "SET":
+            self._data[self._key(a[0])] = self._s(a[1])
+            return "OK"
+        if op == "INCR":
+            key = self._key(a[0])
+            cur = self._as_str(key)
+            if cur is None:
+                cur = "0"
+            n = _int_arg(cur, "INCR value")
+            self._data[key] = str(n + 1)
+            return n + 1
+        if op == "DEL":
+            n = 0
+            for k in a:
+                if self._data.pop(self._key(k), None) is not None:
+                    n += 1
+            return n
+        if op == "HSET":
+            key = self._key(a[0])
+            if len(a) % 2 != 1:
+                raise SoulUnavailable("HSET: wrong number of arguments")
+            h = self._as_hash(key, create=True)
+            new = 0
+            for i in range(1, len(a), 2):
+                f = str(a[i])
+                if f not in h:
+                    new += 1
+                h[f] = self._s(a[i + 1])
+            return new
+        if op == "HSETNX":
+            key = self._key(a[0])
+            h = self._as_hash(key, create=True)
+            f = str(a[1])
+            if f in h:
+                return 0
+            h[f] = self._s(a[2])
+            return 1
+        if op == "HGET":
+            h = self._as_hash(self._key(a[0]))
+            return None if h is None else h.get(str(a[1]))
+        if op == "HMGET":
+            h = self._as_hash(self._key(a[0]))
+            return [None if h is None else h.get(str(f)) for f in a[1:]]
+        if op == "HKEYS":
+            h = self._as_hash(self._key(a[0]))
+            return [] if h is None else list(h.keys())
+        if op == "HLEN":
+            h = self._as_hash(self._key(a[0]))
+            return 0 if h is None else len(h)
+        if op == "HDEL":
+            key = self._key(a[0])
+            h = self._as_hash(key)
+            if h is None:
+                return 0
+            n = 0
+            for f in a[1:]:
+                if h.pop(str(f), None) is not None:
+                    n += 1
+            if not h:
+                self._data.pop(key, None)
+            return n
+        if op == "LPUSH":
+            key = self._key(a[0])
+            l = self._as_list(key, create=True)
+            for v in reversed(a[1:]):
+                l.insert(0, self._s(v))
+            return len(l)
+        if op == "RPUSH":
+            key = self._key(a[0])
+            l = self._as_list(key, create=True)
+            for v in a[1:]:
+                l.append(self._s(v))
+            return len(l)
+        if op == "LRANGE":
+            l = self._as_list(self._key(a[0]))
+            if l is None:
+                return []
+            return self._slice(l, _int_arg(a[1], "start"), _int_arg(a[2], "stop"))
+        if op == "LTRIM":
+            key = self._key(a[0])
+            l = self._as_list(key)
+            if l is None:
+                return "OK"
+            l[:] = self._slice(l, _int_arg(a[1], "start"), _int_arg(a[2], "stop"))
+            if not l:
+                self._data.pop(key, None)
+            return "OK"
+        if op == "SADD":
+            key = self._key(a[0])
+            s = self._as_set(key, create=True)
+            n = 0
+            for m in a[1:]:
+                m = self._s(m)
+                if m not in s:
+                    s.append(m)
+                    n += 1
+            return n
+        if op == "SISMEMBER":
+            s = self._as_set(self._key(a[0]))
+            if s is None:
+                return 0
+            return 1 if self._s(a[1]) in s else 0
+        raise SoulUnavailable(f"unknown command '{op}'")
+
+    # -- value helpers --------------------------------------------------------
+
+    @staticmethod
+    def _key(k) -> str:
+        if not isinstance(k, str):
+            raise _WrongType("key must be a string")
+        return k
+
+    @staticmethod
+    def _s(v) -> str:
+        if isinstance(v, str):
+            return v
+        if isinstance(v, bool):
+            return "1" if v else "0"
+        if isinstance(v, (int, float)):
+            return str(v)
+        raise _WrongType(f"unsupported value type {type(v).__name__}")
+
+    def _as_str(self, key):
+        v = self._data.get(key)
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise _WrongType("key holds a non-string value")
+        return v
+
+    def _as_hash(self, key, create=False):
+        v = self._data.get(key)
+        if v is None:
+            if create:
+                self._data[key] = {}
+                return self._data[key]
+            return None
+        if not isinstance(v, dict):
+            raise _WrongType("key holds a non-hash value")
+        return v
+
+    def _as_list(self, key, create=False):
+        v = self._data.get(key)
+        if v is None:
+            if create:
+                self._data[key] = []
+                return self._data[key]
+            return None
+        if not isinstance(v, list):
+            raise _WrongType("key holds a non-list value")
+        return v
+
+    def _as_set(self, key, create=False):
+        # sets are stored as lists (dedup on SADD) so they persist to JSON
+        return self._as_list(key, create=create)
+
+    @staticmethod
+    def _slice(l, start, stop):
+        n = len(l)
+        if start < 0:
+            start = max(n + start, 0)
+        if stop < 0:
+            stop = n + stop
+        if stop >= n:
+            stop = n - 1
+        if start > stop or start >= n:
+            return []
+        return l[start : stop + 1]
+
+    # -- JSON persistence ------------------------------------------------------
+
+    def _save(self) -> None:
+        tmp = self.path.parent / (self.path.name + ".tmp")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"keys": self._data}, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def _load(self) -> None:
+        try:
+            obj = json.loads(self.path.read_text(encoding="utf-8"))
+        except OSError as e:
+            raise ValueError(f"cannot read FakeRedis file {self.path}: {e}") from e
+        except ValueError as e:
+            raise ValueError(f"corrupt FakeRedis file {self.path}: {e}") from e
+        keys = obj.get("keys") if isinstance(obj, dict) else None
+        if not isinstance(keys, dict):
+            raise ValueError(
+                f"corrupt FakeRedis file {self.path}: expected {{'keys': {{...}}}}"
+            )
+        self._data = keys
+
+
+class UpstashRedis:
+    """Upstash Redis REST client, meant to be pointed at a Sprites gateway URL.
+
+    Wire format (no Authorization header -- the gateway identifies the
+    calling Sprite and injects the real credentials):
+
+    * ``POST {base_url}/`` body ``["CMD", ...]``      -> ``{"result": ...}``
+    * ``POST {base_url}/pipeline`` body ``[[...], ...]``
+      -> ``[{"result": ...}, ...]``
+
+    ``client`` can inject an ``httpx.Client`` (e.g. with ``MockTransport``)
+    for offline tests. Errors: transport failure, non-200, malformed JSON, or
+    any ``{"error": ...}`` in the response (including inside pipeline
+    elements) raise ``SoulUnavailable``.
+    """
+
+    def __init__(self, base_url, timeout=5.0, client=None):
+        self.base_url = str(base_url).rstrip("/")
+        self._client = client if client is not None else httpx.Client(timeout=timeout)
+        self._owns_client = client is None
+
+    # -- store interface ------------------------------------------------------
+
+    def execute(self, cmd):
+        payload = self._post("/", list(cmd))
+        return self._result(payload)
+
+    def pipeline(self, cmds):
+        body = [list(c) for c in cmds]
+        payload = self._post("/pipeline", body)
+        if not isinstance(payload, list):
+            raise SoulUnavailable("unexpected pipeline response: not a list")
+        if len(payload) != len(body):
+            raise SoulUnavailable("pipeline response length mismatch")
+        return [self._result(el) for el in payload]
+
+    # -- internals --------------------------------------------------------------
+
+    @staticmethod
+    def _result(payload):
+        if not isinstance(payload, dict):
+            raise SoulUnavailable("unexpected response payload")
+        if "error" in payload:
+            raise SoulUnavailable(str(payload["error"]))
+        if "result" not in payload:
+            raise SoulUnavailable("response has neither result nor error")
+        return payload["result"]
+
+    def _post(self, suffix, body):
+        url = self.base_url + suffix
+        try:
+            r = self._client.post(url, json=body)
+        except httpx.HTTPError as e:
+            raise SoulUnavailable(f"request to {url} failed: {e}") from e
+        if r.status_code != 200:
+            raise SoulUnavailable(f"{url} returned HTTP {r.status_code}")
+        try:
+            return r.json()
+        except ValueError as e:
+            raise SoulUnavailable(f"{url} returned invalid JSON") from e
+
+    # -- lifecycle ---------------------------------------------------------------
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> "UpstashRedis":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()

@@ -1,0 +1,636 @@
+"""Soul: the memory that survives rollback.
+
+On every fresh start, :meth:`Soul.reconcile` compares the local journal
+(which rolls back with checkpoints) against the external store (which never
+does), classifies the boot, and heals both sides. Store events are
+write-once per seq (``HSETNX``); nothing but ``event_cap`` pruning ever
+deletes them, so the store's event hash is an append-only history that
+survives every rollback.
+
+Rollback handling is idempotent across crashes at any step (invariant 4):
+the ``rollback_detected`` event written locally first carries a deterministic
+``restore_id``; a retry resumes from it, and the ``restores`` list is the
+authoritative dedupe (scanned before appending, so a torn
+``RPUSH + SADD`` pipeline can never produce two records).
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .events import (
+    Event,
+    append_journal,
+    dumps_event,
+    parse_event,
+    read_journal,
+    write_seq_file,
+)
+from .store import SoulUnavailable
+
+KIND_NEWBORN = "NEWBORN"
+KIND_COLD_WAKE = "COLD_WAKE"
+KIND_ROLLED_BACK = "ROLLED_BACK"
+KIND_REINCARNATED = "REINCARNATED"
+KIND_RESYNC = "RESYNC"
+KIND_DEGRADED = "DEGRADED"
+
+RD_KIND = "rollback_detected"  # the local event written when a rollback is handled
+LESSON_CAP = 50
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def _parse_iso(s):
+    if not s:
+        return None
+    try:
+        return (
+            datetime.strptime(str(s), "%Y-%m-%dT%H:%M:%SZ")
+            .replace(tzinfo=timezone.utc)
+            .timestamp()
+        )
+    except ValueError:
+        return None
+
+
+def _safe_int(v):
+    if v is None:
+        return None
+    try:
+        return int(str(v))
+    except ValueError:
+        return None
+
+
+def _restore_id(name: str, local_head_id, store_head_id) -> str:
+    """Deterministic id for a rollback: same disk state + same store state
+    => same id, so a retry after a partial failure reproduces it exactly."""
+    basis = f"{name}|{local_head_id or ''}|{store_head_id or ''}"
+    return "r_" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class ReconcileResult:
+    kind: str
+    local_seq: int | None = None
+    soul_seq: int | None = None  # values seen before reconcile wrote anything
+    lost_events: list = field(default_factory=list)  # ascending, ROLLED_BACK/REINCARNATED
+    diverged: bool = False
+    divergent_local_events: list = field(default_factory=list)
+    asleep_for: float | None = None
+    restore_id: str | None = None
+    detected_at: str | None = None
+    new_detection: bool = False
+    error: str | None = None
+
+
+class Soul:
+    """Memory for one agent on one machine. See the package README."""
+
+    def __init__(self, name, local_dir, store, *, clock=time.time, event_cap=1000,
+                 boot_id=None):
+        self.name = str(name)
+        self.local_dir = Path(local_dir)
+        self.store = store
+        self.clock = clock
+        self.event_cap = max(1, int(event_cap))
+        self.boot_id = str(boot_id) if boot_id else ("b_" + uuid.uuid4().hex[:8])
+        self.degraded = False
+        self.degraded_error = None
+        self._events = []  # valid local journal events, ascending
+        self._seen_soul_seq = None
+        self._seen_seq_val = None
+        self._reload()
+
+    # -- keys ------------------------------------------------------------------
+
+    def _k(self, suffix: str) -> str:
+        return f"soul:{self.name}:{suffix}"
+
+    # -- public API ------------------------------------------------------------
+
+    @property
+    def seq(self) -> int:
+        """Current local seq (0 when nothing recorded)."""
+        return self._events[-1].seq if self._events else 0
+
+    def reconcile(self) -> ReconcileResult:
+        """Call once at startup. NEVER raises: store errors => DEGRADED."""
+        try:
+            return self._reconcile()
+        except SoulUnavailable as e:
+            return self._degraded_result(str(e))
+        except OSError as e:
+            return self._degraded_result(f"local storage error: {e}")
+
+    def retry(self) -> ReconcileResult:
+        """Re-reconcile after an outage. Idempotent."""
+        return self.reconcile()
+
+    def record(self, kind, data=None) -> Event:
+        """Append an event: durable locally FIRST, then mirrored to the store.
+        Never raises on store errors (the event stays local; the next
+        reconcile/RESYNC pushes it up)."""
+        ev = Event(
+            seq=self.seq + 1,
+            id=uuid.uuid4().hex,
+            ts=_iso(self.clock()),
+            boot_id=self.boot_id,
+            kind=str(kind),
+            data=copy.deepcopy(data) if data else {},
+        )
+        try:
+            self._record_internal(ev)
+            self._revive()
+        except SoulUnavailable as e:
+            self._degrade(str(e))
+        return ev
+
+    def heartbeat(self) -> bool:
+        """Touch the store heartbeat. False (never raises) if unavailable."""
+        try:
+            self._store([["SET", self._k("heartbeat"), _iso(self.clock())]])
+            self._revive()
+            return True
+        except SoulUnavailable as e:
+            self._degrade(str(e))
+            return False
+
+    def add_lesson(self, text) -> bool:
+        """Remember a short lesson forever (store-side, survives rollback)."""
+        try:
+            self._store([
+                ["LPUSH", self._k("lessons"), str(text)],
+                ["LTRIM", self._k("lessons"), "0", str(LESSON_CAP - 1)],
+            ])
+            self._revive()
+            return True
+        except SoulUnavailable as e:
+            self._degrade(str(e))
+            return False
+
+    def lessons(self, limit=10) -> list:
+        """Newest lessons first; [] if the store is unavailable."""
+        limit = 10 if limit is None else int(limit)
+        if limit <= 0:
+            return []
+        try:
+            vals = self._store([
+                ["LRANGE", self._k("lessons"), "0", str(limit - 1)]
+            ])[0] or []
+            self._revive()
+            return [str(v) for v in vals]
+        except SoulUnavailable as e:
+            self._degrade(str(e))
+            return []
+
+    def recent(self, limit=20) -> list:
+        """Recent events, oldest..newest, from the store; falls back to the
+        local journal when the store is unavailable or empty."""
+        limit = 20 if limit is None else int(limit)
+        try:
+            keys = self._store([["HKEYS", self._k("events")]])[0] or []
+            seqs = sorted(
+                {s for s in (_safe_int(k) for k in keys) if s is not None},
+                reverse=True,
+            )[: max(limit, 0)]
+            if seqs:
+                vals = self._store([
+                    ["HMGET", self._k("events"), *[str(s) for s in sorted(seqs)]]
+                ])[0] or []
+                out = [e for e in (parse_event(v) for v in vals) if e is not None]
+                out.sort(key=lambda e: e.seq)
+                self._revive()
+                return out
+            self._revive()
+        except SoulUnavailable as e:
+            self._degrade(str(e))
+        return self._events[-limit:] if limit > 0 else []
+
+    def restores(self) -> list:
+        """Rollback records, oldest first; [] if the store is unavailable."""
+        try:
+            vals = self._store([
+                ["LRANGE", self._k("restores"), "0", "-1"]
+            ])[0] or []
+            self._revive()
+        except SoulUnavailable as e:
+            self._degrade(str(e))
+            return []
+        out = []
+        for v in vals:
+            try:
+                rec = json.loads(v)
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+        return out
+
+    # -- reconcile -----------------------------------------------------------------
+
+    def _reconcile(self) -> ReconcileResult:
+        self._reload()
+        events = self._events
+        L = events[-1].seq if events else None
+        self._seen_soul_seq = None
+        self._seen_seq_val = None
+
+        seq_val, hash_keys, heartbeat_ts = self._store([
+            ["GET", self._k("seq")],
+            ["HKEYS", self._k("events")],
+            ["GET", self._k("heartbeat")],
+        ])
+        self._revive()
+
+        seq_int = _safe_int(seq_val)
+        self._seen_seq_val = seq_val
+        hash_seqs = sorted({s for s in (_safe_int(k) for k in (hash_keys or []))
+                            if s is not None})
+        hash_max = hash_seqs[-1] if hash_seqs else None
+        min_held = hash_seqs[0] if hash_seqs else None
+        # The store's effective max seq is robust to a failed `SET seq`
+        # (HSETNX applied, SET not): max of the seq key and the highest
+        # stored event. The hash is the write-once truth; the seq key only
+        # matters when the hash is empty.
+        N = max((x for x in (hash_max, seq_int) if x is not None), default=None)
+        self._seen_soul_seq = N
+
+        # Pending rollback? (crash during a previous rollback handling;
+        # invariant 4 -- resume it idempotently instead of re-classifying.)
+        rd_index = None
+        for i in range(len(events) - 1, -1, -1):
+            if events[i].kind == RD_KIND:
+                rd_index = i
+                break
+        if rd_index is not None:
+            rd = events[rd_index]
+            R = rd.data.get("restore_id") or ""
+            if R:
+                rd_stored = self._event_stored(rd.seq)
+                reported = self._restore_reported(R)
+                need_copies = False
+                if rd.data.get("diverged") and (hash_max is None or L >= hash_max):
+                    _, _, originals = self._fork_structure(rd_index, min_held)
+                    copied = {e.data.get("origin_id") for e in events[rd_index + 1:]}
+                    if any(o.id not in copied for o in originals):
+                        need_copies = True
+                # The finish step (boot + heartbeat + prune) never ran after
+                # rd was written if the store heartbeat still predates it and
+                # rd is still the last local event.
+                finish_missing = (
+                    L is not None
+                    and rd_index == len(events) - 1
+                    and (not heartbeat_ts or heartbeat_ts < rd.ts)
+                )
+                if (not rd_stored) or (not reported) or need_copies or finish_missing:
+                    return self._resume_rollback(
+                        rd, rd_index, R, rd_stored, reported, L, N, hash_max,
+                        min_held,
+                    )
+
+        # ---- the contract's classification table ----
+        if L is None and N is None:
+            self._finish()
+            return ReconcileResult(kind=KIND_NEWBORN)
+
+        if L is None:
+            # body wiped / new body, soul exists: lost = everything still held
+            lost = self._stored_events(hash_seqs)
+            return self._handle_rollback(
+                KIND_REINCARNATED, L=None, N=N, hash_max=hash_max,
+                store_head_id=self._store_head_id(hash_max),
+                lost=lost, lost_from=(lost[0].seq if lost else 1), lost_to=N or 0,
+                divergent=[], diverged=False,
+            )
+
+        if N is None:
+            # local history exists, store holds nothing: push everything up
+            self._finish()
+            return ReconcileResult(kind=KIND_RESYNC, local_seq=L, soul_seq=None)
+
+        store_head_id = self._store_head_id(hash_max)
+        cmp = min(L, hash_max if hash_max is not None else N)
+        local_by_seq = {e.seq: e for e in events}
+
+        # Compare event ids at the highest seq both sides should share
+        # (invariant 5). One HGET short-circuits the common case.
+        se = parse_event(self._store([
+            ["HGET", self._k("events"), str(cmp)]
+        ])[0])
+        le = local_by_seq.get(cmp)
+        if le is not None and (se is None or se.id == le.id):
+            # `se is None` means the store no longer holds cmp: common
+            # history only when it sits below the store's pruned window.
+            # A hole inside the window is a seq the machine's own timeline
+            # never had stored (fork originals above the store's old max),
+            # so we must walk down instead of assuming common history.
+            if se is None and min_held is not None and cmp >= min_held:
+                cands = [e.seq for e in reversed(events) if e.seq < cmp]
+                C, matched = self._walk(cands, local_by_seq, min_held)
+            else:
+                C, matched = cmp, True
+        else:
+            cands = [e.seq for e in reversed(events) if e.seq < cmp]
+            C, matched = self._walk(cands, local_by_seq, min_held)
+
+        if matched and C == cmp:
+            if L == N:
+                self._finish()
+                return ReconcileResult(
+                    kind=KIND_COLD_WAKE, local_seq=L, soul_seq=N,
+                    asleep_for=self._asleep_for(heartbeat_ts),
+                )
+            if L < N:
+                lost = self._stored_events(range(L + 1, N + 1))
+                return self._handle_rollback(
+                    KIND_ROLLED_BACK, L=L, N=N, hash_max=hash_max,
+                    store_head_id=store_head_id,
+                    lost=lost, lost_from=L + 1, lost_to=N,
+                    divergent=[], diverged=False,
+                )
+            # L > N, same event at N: plain RESYNC (never a rollback alarm)
+            self._finish()
+            return ReconcileResult(kind=KIND_RESYNC, local_seq=L, soul_seq=N)
+
+        # Timelines forked: ids differ at the shared head. Find the last
+        # common seq; store-only events after it are lost, local-only events
+        # after it are divergent and will be re-recorded under new seqs.
+        lost = self._stored_events(range(C + 1, N + 1))
+        divergent = [e for e in events if e.seq > C]
+        return self._handle_rollback(
+            KIND_ROLLED_BACK, L=L, N=N, hash_max=hash_max,
+            store_head_id=store_head_id,
+            lost=lost, lost_from=C + 1, lost_to=N,
+            divergent=divergent, diverged=True,
+        )
+
+    # -- rollback handling -----------------------------------------------------------
+
+    def _handle_rollback(self, kind, *, L, N, hash_max, store_head_id, lost,
+                         lost_from, lost_to, divergent, diverged, resume=None):
+        lost_kinds = [e.kind for e in lost]
+
+        if resume is None:
+            local_head_id = self._events[-1].id if self._events else None
+            R = _restore_id(self.name, local_head_id, store_head_id)
+            # seq = max(local, store) + 1: above every seq the store has
+            # ever held (invariant 1) and never colliding with a local seq
+            # (a fork can have the local timeline ahead of the store's).
+            rd = Event(
+                seq=max(L or 0, N or 0) + 1,
+                id=uuid.uuid4().hex,
+                ts=_iso(self.clock()),
+                boot_id=self.boot_id,
+                kind=RD_KIND,
+                data={
+                    "restore_id": R,
+                    "lost_from": int(lost_from),
+                    "lost_to": int(lost_to),
+                    "lost_count": len(lost),
+                    "lost_kinds": lost_kinds,
+                    "diverged": bool(diverged),
+                },
+            )
+            # (a) LOCAL FIRST: the journal line doubles as the durable memo
+            # of restore_id, so any crash after this resumes deterministically.
+            self._append_local(rd)
+            rd_stored = False
+        else:
+            rd = resume["rd"]
+            R = rd.data["restore_id"]
+            rd_stored = resume["rd_stored"]
+        detected_at = rd.ts
+
+        # (b) mirror the rollback_detected event to the store (write-once).
+        if not rd_stored:
+            self._store([
+                ["HSETNX", self._k("events"), str(rd.seq), dumps_event(rd)],
+                ["SET", self._k("seq"), str(rd.seq)],
+            ])
+
+        # (c) the restores record, exactly once: scan the list first (the
+        # authoritative dedupe), then RPUSH + SADD together. A torn pipeline
+        # (RPUSH applied, SADD not) still yields exactly one record.
+        reported = resume["reported"] if resume else self._restore_reported(R)
+        new_detection = not reported
+        if not reported:
+            rec = {
+                "restore_id": R,
+                "detected_at": detected_at,
+                "from_seq": int(lost_from),
+                "to_seq": int(lost_to),
+                "lost_kinds": lost_kinds,
+                "diverged": bool(diverged),
+            }
+            self._store([
+                ["RPUSH", self._k("restores"),
+                 json.dumps(rec, separators=(",", ":"))],
+                ["SADD", self._k("restore_ids"), R],
+            ])
+
+        # Re-record forked local events under new seqs (above the store's
+        # max) with origin_seq/origin_id, so nothing local is silently
+        # dropped. Copies land local-first + store, exactly like record().
+        for orig in divergent:
+            if any(e.data.get("origin_id") == orig.id for e in self._events):
+                continue
+            copy = Event(
+                seq=self.seq + 1,
+                id=uuid.uuid4().hex,
+                ts=_iso(self.clock()),
+                boot_id=self.boot_id,
+                kind=orig.kind,
+                data={**orig.data, "origin_seq": orig.seq, "origin_id": orig.id},
+            )
+            self._record_internal(copy)
+
+        self._finish()
+        return ReconcileResult(
+            kind=kind, local_seq=L, soul_seq=N, lost_events=list(lost),
+            diverged=diverged, divergent_local_events=list(divergent),
+            asleep_for=None, restore_id=R, detected_at=detected_at,
+            new_detection=new_detection, error=None,
+        )
+
+    def _resume_rollback(self, rd, rd_index, R, rd_stored, reported, L, N,
+                         hash_max, min_held=None):
+        kind = KIND_REINCARNATED if rd_index == 0 else KIND_ROLLED_BACK
+        lost_from = int(rd.data.get("lost_from", 1))
+        lost_to = int(rd.data.get("lost_to", N or 0))
+        lost = self._stored_events(range(lost_from, lost_to + 1))
+        divergent = []
+        if rd.data.get("diverged"):
+            _, _, divergent = self._fork_structure(rd_index, min_held)
+        return self._handle_rollback(
+            kind, L=L, N=N, hash_max=hash_max, store_head_id=None,
+            lost=lost, lost_from=lost_from, lost_to=lost_to,
+            divergent=divergent, diverged=bool(rd.data.get("diverged")),
+            resume={"rd": rd, "rd_stored": rd_stored, "reported": reported},
+        )
+
+    # -- helpers ----------------------------------------------------------------------
+
+    def _walk(self, cands, local_by_seq, min_held=None):
+        """Walk candidate seqs (descending) until local and store agree on
+        the event id at the same seq. A seq the store no longer holds counts
+        as common history only below its held window (pruned); a hole inside
+        the window is a seq never stored on this machine's timeline, so the
+        walk keeps going down. Returns (last_common_seq, matched)."""
+        if not cands:
+            return 0, False
+        vals = self._store([
+            ["HMGET", self._k("events"), *[str(s) for s in cands]]
+        ])[0] or []
+        for s, raw in zip(cands, vals):
+            le = local_by_seq.get(s)
+            if le is None:
+                continue
+            se = parse_event(raw)
+            if se is None:
+                if min_held is None or s < min_held:
+                    return s, True  # pruned below the store's window
+                continue  # a hole: never stored here; keep walking down
+            if se.id == le.id:
+                return s, True
+        return 0, False
+
+    def _fork_structure(self, rd_index, min_held=None):
+        """Recompute (last_common_seq, matched, local_events_after_it) for the
+        events written before a pending rollback_detected event."""
+        before = self._events[:rd_index]
+        if not before:
+            return 0, False, []
+        local_by_seq = {e.seq: e for e in before}
+        cands = [e.seq for e in reversed(before)]
+        C, matched = self._walk(cands, local_by_seq, min_held)
+        if not matched:
+            C = 0
+        return C, matched, [e for e in before if e.seq > C]
+
+    def _stored_events(self, seqs):
+        seqs = sorted({int(s) for s in seqs})
+        if not seqs:
+            return []
+        vals = self._store([
+            ["HMGET", self._k("events"), *[str(s) for s in seqs]]
+        ])[0] or []
+        out = [e for e in (parse_event(v) for v in vals) if e is not None]
+        out.sort(key=lambda e: e.seq)
+        return out
+
+    def _store_head_id(self, hash_max):
+        if hash_max is None:
+            return None
+        se = parse_event(self._store([
+            ["HGET", self._k("events"), str(hash_max)]
+        ])[0])
+        return se.id if se else None
+
+    def _event_stored(self, seq) -> bool:
+        return self._store([
+            ["HGET", self._k("events"), str(seq)]
+        ])[0] is not None
+
+    def _restore_reported(self, R) -> bool:
+        vals = self._store([
+            ["LRANGE", self._k("restores"), "0", "-1"]
+        ])[0] or []
+        for v in vals:
+            try:
+                rec = json.loads(v)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("restore_id") == R:
+                return True
+        return False
+
+    def _asleep_for(self, heartbeat_ts):
+        then = _parse_iso(heartbeat_ts)
+        if then is None:
+            return None
+        return max(0.0, float(self.clock()) - then)
+
+    def _finish(self):
+        """End of every successful reconcile: push any local events the
+        store is missing (write-once), update boot + heartbeat, prune to
+        event_cap. Only this pruning ever deletes store events."""
+        keys = self._store([["HKEYS", self._k("events")]])[0] or []
+        seqs = {s for s in (_safe_int(k) for k in keys) if s is not None}
+        hash_max = max(seqs) if seqs else None
+        missing = [e for e in self._events
+                   if hash_max is None or e.seq > hash_max]
+        head = self._events[-1].seq if self._events else 0
+        seq_int = _safe_int(self._seen_seq_val)
+        # self-heal a stale seq key (e.g. HSETNX applied but `SET seq` failed)
+        stale = seq_int is not None and seq_int < head
+        if missing or stale:
+            cmds = [["HSETNX", self._k("events"), str(e.seq), dumps_event(e)]
+                    for e in missing]
+            cmds.append(["SET", self._k("seq"),
+                         str(max(head, seq_int or 0))])
+            self._store(cmds)
+        self._store([
+            ["SET", self._k("boot"), self.boot_id],
+            ["SET", self._k("heartbeat"), _iso(self.clock())],
+        ])
+        if seqs or missing:
+            all_seqs = seqs | {e.seq for e in missing}
+            top = max(all_seqs)
+            prune = sorted(s for s in all_seqs if top - s >= self.event_cap)
+            if prune:
+                self._store([
+                    ["HDEL", self._k("events"), *[str(s) for s in prune]]
+                ])
+
+    # -- local writes / degraded state --------------------------------------------
+
+    def _record_internal(self, ev: Event) -> None:
+        """Local first (journal + fsync + atomic seq file), then the store
+        (HSETNX + SET seq). Raises SoulUnavailable from the store step;
+        the local write has already happened by then."""
+        self._append_local(ev)
+        self._store([
+            ["HSETNX", self._k("events"), str(ev.seq), dumps_event(ev)],
+            ["SET", self._k("seq"), str(ev.seq)],
+        ])
+
+    def _append_local(self, ev: Event) -> None:
+        append_journal(self.local_dir, ev)
+        write_seq_file(self.local_dir, ev.seq)
+        self._events.append(ev)
+
+    def _reload(self) -> None:
+        self._events = read_journal(self.local_dir)
+
+    def _store(self, cmds):
+        return self.store.pipeline(cmds)
+
+    def _degrade(self, msg) -> None:
+        self.degraded = True
+        self.degraded_error = msg
+
+    def _revive(self) -> None:
+        self.degraded = False
+        self.degraded_error = None
+
+    def _degraded_result(self, error) -> ReconcileResult:
+        self._degrade(error)
+        return ReconcileResult(
+            kind=KIND_DEGRADED,
+            local_seq=self._events[-1].seq if self._events else None,
+            soul_seq=self._seen_soul_seq,
+            error=error,
+        )
