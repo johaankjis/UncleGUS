@@ -1,0 +1,5 @@
+// web/tests/index.js
+// Aggregator entrypoint so both `node --test web/tests/` and `node --test web/tests/*.test.mjs` run all tests.
+import './state_view.test.mjs';
+import './scheduler.test.mjs';
+import './mock_and_api.test.mjs';
