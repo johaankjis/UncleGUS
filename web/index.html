@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Uncle Gus — Roll back the machine, not the memory.</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="mood-content" data-connection="connecting">
+  <!-- Dimmed overlay when Sprite is waking up / request fails or > 4s -->
+  <div id="getting-up-banner" class="getting-up-banner" role="status" aria-live="polite" hidden>
+    <div class="getting-up-inner">
+      <span class="getting-up-spinner" aria-hidden="true"></span>
+      <div class="getting-up-copy">
+        <strong id="getting-up-title">Gus is getting up...</strong>
+        <span id="getting-up-subtitle">Warming up the Sprite dining room — retrying automatically.</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wake from DROWSY or 5-min idle overlay bar -->
+  <button
+    type="button"
+    id="wake-gus-banner"
+    class="wake-gus-banner"
+    aria-label="Zzz, click to wake Uncle Gus"
+    hidden
+  >
+    <span class="wake-zzz" aria-hidden="true">Zzz</span>
+    <span id="wake-gus-text" class="wake-text">Zzz, click to wake</span>
+  </button>
+
+  <header class="site-header">
+    <div class="brand-block">
+      <div class="brand-eyebrow">Fly.io Hacksgiving • Leftovers</div>
+      <h1 class="brand-title">Uncle Gus</h1>
+      <p class="brand-tagline">“Roll back the machine, not the memory.”</p>
+    </div>
+
+    <div class="status-cluster" aria-label="System connection and brain mode">
+      <div id="connection-pill" class="status-pill status-connecting" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="connection-label">Connecting to Sprite...</span>
+      </div>
+
+      <div id="brain-pill" class="status-pill brain-pill" title="Gus's active brain mode">
+        <span class="brain-icon" aria-hidden="true">🧠</span>
+        <span id="brain-label">Brain: Canned</span>
+      </div>
+
+      <div id="poll-pill" class="status-pill poll-pill" title="Polling cadence">
+        <span id="poll-label">Poll: 1.5s</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Mock mode control bar (only visible when ?mock=1) -->
+  <section id="mock-toolbar" class="mock-toolbar" aria-label="Mock mode controls" hidden>
+    <div class="mock-toolbar-left">
+      <span class="mock-badge">MOCK MODE (?mock=1)</span>
+      <span class="mock-hint">Simulating frozen M1 API contract with live fluctuating vitals.</span>
+    </div>
+    <div class="mock-toolbar-controls" role="group" aria-label="Inspect mood states">
+      <button type="button" class="mock-mood-btn is-active" data-mock-mood="AUTO">Auto-Cycle</button>
+      <button type="button" class="mock-mood-btn" data-mock-mood="CONTENT">CONTENT</button>
+      <button type="button" class="mock-mood-btn" data-mock-mood="STUFFED">STUFFED</button>
+      <button type="button" class="mock-mood-btn" data-mock-mood="HEATED">HEATED</button>
+      <button type="button" class="mock-mood-btn" data-mock-mood="DROWSY">DROWSY</button>
+      <button type="button" class="mock-mood-btn" data-mock-mood="GROGGY">GROGGY</button>
+      <button type="button" class="mock-mood-btn" data-mock-mood="SHOOK">SHOOK</button>
+    </div>
+  </section>
+
+  <main class="dining-room-layout" id="app-main">
+    <!-- Left Column: Uncle Gus Character, Mood & Body Vitals -->
+    <section class="gus-column" aria-labelledby="gus-character-heading">
+      <!-- Character & Mood Stage Card -->
+      <article class="card character-card" id="character-card">
+        <div class="character-header">
+          <div>
+            <h2 id="gus-character-heading" class="card-title">Uncle Gus at the Table</h2>
+            <p class="character-bio">
+              Old enough to remember Thanksgiving 2019. Warm, dramatic, a little petty, deeply loyal.
+            </p>
+          </div>
+          <div id="mood-badge" class="mood-badge" aria-live="polite">
+            CONTENT • At the Table
+          </div>
+        </div>
+
+        <!-- 2D CSS/SVG Character Stage with distinct visual per mood -->
+        <div class="avatar-stage" id="avatar-stage" data-mood="CONTENT">
+          <!-- Atmospheric background accents -->
+          <div class="stage-backdrop" aria-hidden="true">
+            <div class="steam-plume steam-left"></div>
+            <div class="steam-plume steam-right"></div>
+            <div class="zzz-cloud"><span>Z</span><span>z</span><span>z</span></div>
+            <div class="rewind-glitch-bar">◄◄ VHS CHECKPOINT REWIND</div>
+          </div>
+
+          <!-- Uncle Gus 2D Illustrated Avatar -->
+          <div class="gus-figure" aria-hidden="true">
+            <svg class="gus-svg" viewBox="0 0 260 230" xmlns="http://www.w3.org/2000/svg">
+              <!-- Chair Back -->
+              <rect x="48" y="45" width="164" height="145" rx="18" class="svg-chair-back" />
+              <rect x="58" y="55" width="144" height="125" rx="12" class="svg-chair-inset" />
+
+              <!-- Gus Torso / Sweater & Belly (expands when STUFFED) -->
+              <g class="gus-torso-group">
+                <ellipse cx="130" cy="175" rx="68" ry="48" class="svg-sweater" />
+                <!-- Plaid/Argyle vest detail -->
+                <path d="M95 140 L130 185 L165 140" fill="none" stroke-width="4" class="svg-vest-trim" />
+                <!-- Belt & Buckle (undone when STUFFED) -->
+                <rect x="68" y="190" width="124" height="12" rx="4" class="svg-belt" />
+                <rect x="120" y="187" width="20" height="18" rx="3" class="svg-buckle" />
+              </g>
+
+              <!-- Head & Ears -->
+              <g class="gus-head-group">
+                <circle cx="80" cy="96" r="11" class="svg-skin" />
+                <circle cx="180" cy="96" r="11" class="svg-skin" />
+                <ellipse cx="130" cy="95" rx="50" ry="46" class="svg-skin svg-face" />
+
+                <!-- Hair tufts (silver-gray) -->
+                <path d="M80 78 Q72 56 94 54" class="svg-hair" />
+                <path d="M180 78 Q188 56 166 54" class="svg-hair" />
+                <path d="M118 49 Q130 40 142 49" class="svg-hair" />
+
+                <!-- Rosy cheeks / Flush -->
+                <ellipse cx="97" cy="105" rx="10" ry="6" class="svg-cheek" />
+                <ellipse cx="163" cy="105" rx="10" ry="6" class="svg-cheek" />
+
+                <!-- Glasses frames -->
+                <g class="gus-glasses">
+                  <rect x="92" y="79" width="32" height="24" rx="6" class="svg-glasses" />
+                  <rect x="136" y="79" width="32" height="24" rx="6" class="svg-glasses" />
+                  <line x1="124" y1="90" x2="136" y2="90" class="svg-glasses" />
+                </g>
+
+                <!-- Eyes: open vs half-lidded vs closed vs wide shook -->
+                <g class="gus-eyes">
+                  <circle cx="108" cy="91" r="4.5" class="svg-pupil eye-open" />
+                  <circle cx="152" cy="91" r="4.5" class="svg-pupil eye-open" />
+                  <!-- Eyelids for DROWSY / GROGGY -->
+                  <line x1="97" y1="91" x2="119" y2="91" class="svg-eyelid" />
+                  <line x1="141" y1="91" x2="163" y2="91" class="svg-eyelid" />
+                </g>
+
+                <!-- Eyebrows (expressive per mood) -->
+                <path d="M94 74 Q108 69 121 74" class="svg-brow brow-left" />
+                <path d="M139 74 Q152 69 166 74" class="svg-brow brow-right" />
+
+                <!-- Nose -->
+                <ellipse cx="130" cy="100" rx="8" ry="6" class="svg-nose" />
+
+                <!-- Walrus Mustache -->
+                <path d="M100 116 Q115 106 130 113 Q145 106 160 116 Q155 126 130 121 Q105 126 100 116 Z" class="svg-mustache" />
+
+                <!-- Mouth (changes per mood) -->
+                <path d="M116 125 Q130 134 144 125" class="svg-mouth mouth-smile" />
+                <ellipse cx="130" cy="127" rx="8" ry="6" class="svg-mouth mouth-open" />
+                <path d="M116 129 Q130 121 144 129" class="svg-mouth mouth-frown" />
+              </g>
+
+              <!-- Table Edge & Thanksgiving Plate -->
+              <rect x="20" y="204" width="220" height="22" rx="6" class="svg-table" />
+              <ellipse cx="130" cy="206" rx="44" ry="8" class="svg-plate" />
+              <path d="M108 204 Q130 184 152 204 Z" class="svg-turkey-roast" />
+            </svg>
+          </div>
+
+          <!-- Activity & Mood Tag inside stage -->
+          <div class="stage-footer">
+            <span id="activity-chip" class="activity-chip">At the table</span>
+            <span id="mood-tagline" class="mood-tagline">At the table, ready to plan</span>
+          </div>
+        </div>
+
+        <!-- Latest Speech Bubble & Mood Reason -->
+        <div class="speech-bubble-wrap">
+          <div class="speech-bubble" aria-label="Uncle Gus's latest remark">
+            <span class="speech-quote-mark" aria-hidden="true">“</span>
+            <p id="gus-speech-text" class="speech-text">Pass the gravy.</p>
+          </div>
+          <div class="mood-reason-row">
+            <span class="mood-reason-label">Mood feeling:</span>
+            <span id="gus-mood-reason" class="mood-reason-text">Belly's fine, temper's fine. Pass the gravy.</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Live Body Vitals Card -->
+      <article class="card vitals-card" aria-labelledby="vitals-heading">
+        <div class="card-header-row">
+          <h2 id="vitals-heading" class="card-title">Sprite Body Vitals</h2>
+          <span class="vitals-sub">Machine metrics mapped to feelings</span>
+        </div>
+
+        <div class="vitals-list">
+          <!-- Stomach (Disk / Pantry) -->
+          <div class="vital-item" id="vital-stomach" data-tone="calm">
+            <div class="vital-top">
+              <span class="vital-name">
+                <span class="vital-icon" aria-hidden="true">🥧</span>
+                Stomach <small>(Disk &amp; Pantry)</small>
+              </span>
+              <span id="stomach-pct" class="vital-pct">31.0%</span>
+            </div>
+            <div
+              class="vital-bar-track"
+              role="progressbar"
+              aria-label="Stomach fullness"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="31"
+              id="stomach-progressbar"
+            >
+              <div id="stomach-bar" class="vital-bar-fill" style="width: 31.0%"></div>
+            </div>
+            <div class="vital-detail-row">
+              <span id="stomach-detail">Disk 31.0% • Pantry 0.0%</span>
+              <span class="vital-threshold-hint">STUFFED ≥ 80%</span>
+            </div>
+          </div>
+
+          <!-- Temper (CPU) -->
+          <div class="vital-item" id="vital-temper" data-tone="calm">
+            <div class="vital-top">
+              <span class="vital-name">
+                <span class="vital-icon" aria-hidden="true">🌶️</span>
+                Temper <small>(CPU Load)</small>
+              </span>
+              <span id="temper-pct" class="vital-pct">8.0%</span>
+            </div>
+            <div
+              class="vital-bar-track"
+              role="progressbar"
+              aria-label="Temper CPU load"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="8"
+              id="temper-progressbar"
+            >
+              <div id="temper-bar" class="vital-bar-fill" style="width: 8.0%"></div>
+            </div>
+            <div class="vital-detail-row">
+              <span id="temper-detail">3-tick avg CPU 8.0%</span>
+              <span class="vital-threshold-hint">HEATED ≥ 85%</span>
+            </div>
+          </div>
+
+          <!-- Heartbeat (Memory) -->
+          <div class="vital-item" id="vital-heartbeat" data-tone="calm">
+            <div class="vital-top">
+              <span class="vital-name">
+                <span class="vital-icon" aria-hidden="true">❤️</span>
+                Heartbeat <small>(Memory)</small>
+              </span>
+              <span id="heartbeat-pct" class="vital-pct">40.1%</span>
+            </div>
+            <div
+              class="vital-bar-track"
+              role="progressbar"
+              aria-label="Heartbeat memory usage"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="40"
+              id="heartbeat-progressbar"
+            >
+              <div id="heartbeat-bar" class="vital-bar-fill" style="width: 40.1%"></div>
+            </div>
+            <div class="vital-detail-row">
+              <span id="heartbeat-detail">RAM usage 40.1%</span>
+              <span class="vital-threshold-hint">/proc/meminfo</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- System Meta Grid: Uptime, Awake Since, Wake Kind, Brain -->
+        <dl class="meta-grid" aria-label="Sprite uptime and wake telemetry">
+          <div class="meta-cell">
+            <dt>Uptime</dt>
+            <dd id="meta-uptime">1h 28m</dd>
+          </div>
+          <div class="meta-cell">
+            <dt>Awake Since</dt>
+            <dd id="meta-awake-since">2026-11-28 18:02:10Z</dd>
+          </div>
+          <div class="meta-cell">
+            <dt>Last Wake</dt>
+            <dd id="meta-last-wake">Cold boot</dd>
+          </div>
+          <div class="meta-cell">
+            <dt>Brain Mode</dt>
+            <dd id="meta-brain">Canned Folk Wisdom</dd>
+          </div>
+        </dl>
+      </article>
+    </section>
+
+    <!-- Right Column: Dining Table Chat History & Message Composer -->
+    <section class="chat-column" aria-labelledby="chat-heading">
+      <article class="card chat-card">
+        <div class="chat-header">
+          <div>
+            <h2 id="chat-heading" class="card-title">Thanksgiving Table Talk</h2>
+            <p class="chat-subtitle">
+              Plan dishes, guests, or test Uncle Gus's memory. Short replies, big opinions.
+            </p>
+          </div>
+          <div class="signature-pill" aria-hidden="true">
+            “I remember.”
+          </div>
+        </div>
+
+        <!-- Accessible live region for new Gus messages -->
+        <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+        <!-- Scrollable message feed -->
+        <div
+          id="chat-messages"
+          class="chat-messages"
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions"
+          aria-label="Conversation with Uncle Gus"
+        >
+          <div class="chat-empty" id="chat-empty-state">
+            Pulling up a chair at the dining table...
+          </div>
+        </div>
+
+        <!-- Typing / thinking indicator -->
+        <div id="typing-indicator" class="typing-indicator" role="status" aria-live="polite" hidden>
+          <span class="typing-dots" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </span>
+          <span class="typing-label">Uncle Gus is formulating an opinion...</span>
+        </div>
+
+        <!-- Inline error banner for 422 or network errors -->
+        <div id="chat-error" class="chat-error" role="alert" hidden></div>
+
+        <!-- Message Input Form -->
+        <form id="chat-form" class="chat-form" novalidate>
+          <div class="input-wrapper">
+            <label for="chat-input" class="sr-only">Message to Uncle Gus</label>
+            <textarea
+              id="chat-input"
+              name="message"
+              class="chat-input"
+              rows="2"
+              maxlength="2000"
+              placeholder="Talk to Uncle Gus... (Press Enter to send, Shift+Enter for new line)"
+              aria-describedby="char-counter chat-error"
+              required
+            ></textarea>
+          </div>
+
+          <div class="chat-form-footer">
+            <div class="prompt-chips" aria-label="Quick conversation starters">
+              <button type="button" class="prompt-chip" data-prompt="Who is bringing the pie this year?">
+                🥧 Who's bringing pie?
+              </button>
+              <button type="button" class="prompt-chip" data-prompt="How is your stomach feeling after that turkey?">
+                🦃 Check stomach
+              </button>
+              <button type="button" class="prompt-chip" data-prompt="Do you still remember Thanksgiving 2019?">
+                📓 Thanksgiving 2019
+              </button>
+            </div>
+
+            <div class="send-cluster">
+              <span id="char-counter" class="char-counter" aria-live="off">0 / 2000</span>
+              <button type="submit" id="chat-send-btn" class="send-btn">
+                <span id="send-btn-text">Pass It Over</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </article>
+    </section>
+  </main>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
