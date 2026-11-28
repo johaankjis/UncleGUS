@@ -677,10 +677,15 @@ class Soul:
             pruned range as holes, i.e. a false fork. Checked for EVERY
             event: degraded recording is local-only and lands above the
             store's max, so a legitimate unsynced event is never below it.
-          * events before ANY diverged rollback_detected (not only the
-            latest one): they belong to the abandoned fork, which is kept
-            via its origin_id copies.
-          * any event whose id is the origin_id of a local copy.
+          * any event whose id is the ``origin_id`` of a local copy: it sat
+            on an abandoned fork branch and is preserved via that copy.
+            The skip requires the copy to ACTUALLY exist -- a crash after
+            the local ``rollback_detected`` but before the copies were
+            written, followed by e.g. a store wipe, reaches ``_finish``
+            with no copies at all; skipping the originals by position
+            (``seq >= lost_from`` of any diverged rd) would drop them
+            from external memory forever. When handling completed, the
+            copies exist locally, so this is behaviour-identical there.
         """
         keys = self._store([["HKEYS", self._k("events")]])[0] or []
         seqs = {s for s in (_safe_int(k) for k in keys) if s is not None}
@@ -691,28 +696,15 @@ class Soul:
             data = e.data if isinstance(e.data, dict) else {}
             if data.get("origin_id"):
                 copied_ids.add(data["origin_id"])
-        # For each event, the smallest lost_from of any LATER diverged
-        # rollback: an event at or above it, before that rd, sat on the
-        # abandoned branch of that fork. Events below it are common history.
-        fork_floor = [None] * len(self._events)
-        floor = None
-        for i in range(len(self._events) - 1, -1, -1):
-            fork_floor[i] = floor
-            e = self._events[i]
-            data = e.data if isinstance(e.data, dict) else {}
-            if e.kind == RD_KIND and data.get("diverged"):
-                lf = _safe_int(data.get("lost_from"))
-                if lf is not None:
-                    floor = lf if floor is None else min(floor, lf)
         missing = []
-        for i, e in enumerate(self._events):
+        for e in self._events:
             if e.seq in seqs:
                 continue  # write-once: never try to touch an occupied seq
             if min_held is not None and e.seq < min_held:
                 continue  # below the held window: never resurrect (an
                 #           unconfirmed one there was copied as divergent)
-            if e.id in copied_ids or (fork_floor[i] is not None and e.seq >= fork_floor[i]):
-                continue  # abandoned fork branch, preserved via its copies
+            if e.id in copied_ids:
+                continue  # abandoned fork branch, preserved via its copy
             missing.append(e)
         head = self._events[-1].seq if self._events else 0
         seq_int = _safe_int(self._seen_seq_val)
@@ -752,19 +744,25 @@ class Soul:
 
         Returns True when the event is in the store hash under its own seq
         (freshly HSETNX'd, or an idempotent re-mirror of the same event),
-        False when a *different* event occupies the seq (a fork). The seq
-        key is only advanced after a successful HSETNX, and never backwards:
-        a collision must not regress it (the next reconcile classifies the
-        fork instead). Raises SoulUnavailable on a store failure, after
-        which the event may or may not be stored -- _finish re-checks.
+        False when a *different* event occupies the seq (a fork) -- or when
+        the store's event hash is empty (wiped; the seq key alone proves
+        nothing), so the event is never written alone into a store that
+        forgot our earlier history. The seq key is only advanced after a
+        successful HSETNX, and never backwards: a collision must not
+        regress it (the next reconcile classifies the fork instead).
+        Raises SoulUnavailable on a store failure, after which the event
+        may or may not be stored -- _finish re-checks.
         """
         if ev.seq > 1:
-            cur0, held = self._store([["GET", self._k("seq")], ["HLEN", self._k("events")]])
-            if cur0 is None and not held:
-                # The store forgot everything (flushed/wiped) since we last
-                # synced. Writing just this event would make the store look
-                # pruned below it and strand our earlier history: report it
-                # like a collision so the caller reconciles (RESYNC).
+            held = self._store([["HLEN", self._k("events")]])[0]
+            if not held:
+                # The store's event hash is empty -- a full wipe, or a
+                # partial one that left the `seq` key behind (which used to
+                # bypass this guard: the key looked alive while every
+                # confirmed event was gone). The seq key proves nothing:
+                # writing just this event would make the store look pruned
+                # below it and strand our earlier history. Report it like a
+                # collision so the caller reconciles (RESYNC).
                 return False
         created, cur = self._store([
             ["HSETNX", self._k("events"), str(ev.seq), dumps_event(ev)],
@@ -786,10 +784,14 @@ class Soul:
             self._store([["SET", self._k("seq"), str(value)]])
 
     def _append_local(self, ev: Event) -> None:
-        if not self._events and self._synced is None:
-            # A brand-new history: start the watermark at 0, before the first
-            # event is durable, so a missing file always means "legacy".
-            self._set_synced(0)
+        if self._synced is None:
+            # No watermark yet: a brand-new history (nothing durable -> 0) or
+            # a legacy directory from before the watermark existed. Freeze
+            # the legacy assumption at the CURRENT seq -- everything up to
+            # here was confirmed -- so events appended from now on count as
+            # unconfirmed and can never be mistaken for pruned common
+            # history (which would silently drop them from external memory).
+            self._set_synced(self.seq)
         append_journal(self.local_dir, ev)
         write_seq_file(self.local_dir, ev.seq)
         self._events.append(ev)
@@ -797,6 +799,21 @@ class Soul:
     def _reload(self) -> None:
         self._events = read_journal(self.local_dir)
         self._synced = read_synced_file(self.local_dir)
+        if self._synced is not None and self._synced > self.seq:
+            # A torn/truncated journal left the watermark AHEAD of the last
+            # valid local seq. Left as is, every future append would inherit
+            # a confirmation it never had (the events the watermark counted
+            # are gone), and a degraded event below it could be read as
+            # pruned common history and silently dropped. Clamp to the
+            # journal's real head and persist BEFORE the next append, or a
+            # crash in between would reboot on the stale file and re-open
+            # the same hole for the event just appended.
+            clamped = self.seq
+            try:
+                write_synced_file(self.local_dir, clamped)
+            except OSError:
+                pass  # best effort: re-clamped identically on every boot
+            self._synced = clamped
 
     def _confirmed(self, seq) -> bool:
         """Was the local event at `seq` ever confirmed in the store?
