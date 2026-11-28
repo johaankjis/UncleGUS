@@ -15,8 +15,10 @@ Every failure mode -- network error, timeout, HTTP non-200, ``{"error": ...}``
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -130,8 +132,15 @@ class FakeRedis:
         if op == "GET":
             return self._as_str(self._key(a[0]))
         if op == "SET":
+            # Only the two forms spritesoul speaks are supported: SET k v
+            # and SET k v NX (the path wire's claim protocol). Anything
+            # else with trailing options must raise -- never silently
+            # fall back to a plain SET.
             key = self._key(a[0])
-            if len(a) == 3 and str(a[2]).upper() == "NX":
+            if len(a) == 3:
+                if str(a[2]).upper() != "NX":
+                    raise SoulUnavailable(
+                        f"SET: unsupported trailing option {a[2]!r}")
                 # SET key value NX: write only if the key does not exist
                 # (atomic; single Redis command). This is the claim
                 # protocol's write-once decision, run through the
@@ -141,6 +150,8 @@ class FakeRedis:
                     return None
                 self._data[key] = self._s(a[1])
                 return "OK"
+            if len(a) != 2:
+                raise SoulUnavailable("SET: wrong number of arguments")
             self._data[key] = self._s(a[1])
             return "OK"
         if op == "INCR":
@@ -385,23 +396,34 @@ class UpstashRedis:
       command in lowercase, every argument except the last percent-encoded
       as a path segment, and (with 2+ arguments) the LAST argument sent
       as the raw request body (``Content-Type: text/plain; charset=utf-8``).
-      Keys always stay in the path the connector routes on; big JSON
-      values and free text never go in the URL. There is no batch
+      Keys always stay in the path the connector routes on; **values never
+      go in the URL** -- by construction, not convention: a path-safety
+      guard (see :meth:`_path_send`) rejects any request whose command
+      name or non-last argument falls outside ``[A-Za-z0-9_.:-]+`` before
+      a single byte is sent, so free text and JSON values can only ever
+      travel as byte-exact request *bodies*. (Verified live on the real
+      gateway: it percent-decodes ``%2F`` back to ``/`` *before* splitting
+      the path, so a value in a path segment that contains ``/`` shifts
+      the argument list and fails with HTTP 400 ``ERR syntax error``.)
+      There is no batch
       endpoint: :meth:`pipeline` always sends one by one (the decided
       :attr:`pipeline_mode` is ``"off"``), and the connector's command
       allow-list is narrower: **HKEYS is rejected**, so it is emulated via
       ``hgetall`` (see :data:`_PATH_TRANSLATIONS`), and **HSETNX is
-      rejected** too, so it is emulated with an atomic *claim key*
-      protocol (see :meth:`_path_hsetnx`): ``SET {hash}:claim:{field} v
-      NX`` -- a command the connector supports atomically -- becomes the
-      write-once decision, and a lost claim repairs the winner's field
-      with the winner's own value. :meth:`_path_hdel` deletes the claim
-      keys after the ``hdel`` itself, so a pruned field can be written
+      rejected** too, so it is emulated with an atomic *content-hash
+      claim* protocol (see :meth:`_path_hsetnx`): the value is staged
+      under ``{hash}:val:{field}:{sha256(v)}``, then ``SET
+      {hash}:claim:{field} {sha256(v)} NX`` -- a command the connector
+      runs atomically -- becomes the write-once decision, and a lost
+      claim repairs the winner's field with the WINNER's own staged
+      bytes. :meth:`_path_hdel` deletes the claim and staged-value keys
+      after the ``hdel`` itself, so a pruned field can be written
       again like on real Redis.
 
       Invalid input on this wire -- a non-list command, an empty/blank
-      command name, an empty path-segment argument, or an empty LAST
-      argument (a 0-byte body is indistinguishable from no body) --
+      command name, an argument that cannot become a path segment (empty
+      or outside ``[A-Za-z0-9_.:-]``), or an empty LAST argument (a
+      0-byte body is indistinguishable from no body) --
       raises :class:`SoulUnavailable` before any request is sent.
     * ``"auto"`` -- deterministic, no network probe: ``"path"`` if the
       base URL's path contains ``/v1/gateway/`` (the Sprites gateway),
@@ -456,6 +478,13 @@ class UpstashRedis:
     # Commands the Fly connector rejects on the path wire, emulated with an
     # allowed command plus a client-side result adapter: HKEYS -> HGETALL.
     _PATH_TRANSLATIONS = {"HKEYS": ("HGETALL", _hgetall_to_hkeys)}
+    # Path-safety guard: the command name and every argument that would
+    # become a URL path segment (all args except the last, which travels
+    # as the byte-exact request body) must match this. Nothing outside
+    # [A-Za-z0-9_.:-] can ever reach a URL of this wire, so the gateway's
+    # decode-%2F-then-split behavior can never shift an argument list.
+    # (\Z, not $: a trailing newline must not slip past the guard.)
+    _PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.:\-]+\Z")
     _BODY_CONTENT_TYPE = "text/plain; charset=utf-8"
 
     def __init__(self, base_url, timeout=5.0, client=None, pipeline="auto",
@@ -509,12 +538,21 @@ class UpstashRedis:
         return self._result(payload)
 
     def pipeline(self, cmds):
-        body = [list(c) for c in cmds]
         if self._wire == "path":
             # No batch endpoint on the path wire: always one by one, same
             # semantics as pipeline="off" (first error raises, the rest
             # are never sent). Never probes, never touches /pipeline.
+            # Bad input raises SoulUnavailable -- never TypeError -- so a
+            # soul turns it into DEGRADED instead of crashing, exactly
+            # like every other store failure.
+            try:
+                body = [list(c) for c in cmds]
+            except TypeError:
+                raise SoulUnavailable(
+                    "pipeline must be an iterable of iterables of arguments"
+                ) from None
             return self._pipeline_singles(body)
+        body = [list(c) for c in cmds]
         if self._pipeline == "auto" and self._pipeline_mode is None:
             with self._probe_lock:
                 if self._pipeline_mode is None:  # another thread may have decided
@@ -542,16 +580,34 @@ class UpstashRedis:
     # -- path wire: command dispatch + the HSETNX/HDEL claim protocol --------
 
     @staticmethod
+    def _content_digest(v: str) -> str:
+        """sha256 hex digest of a field value: the claim coin of the
+        HSETNX emulation (see :meth:`_path_hsetnx`)."""
+        return hashlib.sha256(v.encode("utf-8")).hexdigest()
+
+    @staticmethod
     def _claim_key(h, f):
         """The write-once claim key emulating HSETNX on the path wire:
         ``{hash}:claim:{field}`` (e.g. ``soul:gus:events:claim:4``).
 
         A plain STRING key outside the events hash -- it never shows up
-        in the hash's HGETALL/HKEYS results. Its value is the exact field
-        value the claim winner intended to write, so a crashed winner's
-        write can be repaired by copying the claim (the winner's
-        immutable value, never a later loser's)."""
+        in the hash's HGETALL/HKEYS results. Its value is the sha256 hex
+        digest (see :meth:`_content_digest`) of the exact field value the
+        claim winner STAGED before claiming, so a crashed winner's write
+        can be repaired from :meth:`_val_key` -- the winner's own
+        immutable bytes, never a later loser's."""
         return f"{h}:claim:{f}"
+
+    @staticmethod
+    def _val_key(h, f, digest):
+        """The staged-value key of the HSETNX claim protocol:
+        ``{hash}:val:{field}:{digest}`` (e.g.
+        ``soul:gus:events:val:4:e3b0c442...``). Holds the exact bytes the
+        writer of ``digest`` intended for the field -- staged (sent as
+        the request body, never in the URL) BEFORE the claim that names
+        it, so a claim can never point at a value that was never
+        staged."""
+        return f"{h}:val:{f}:{digest}"
 
     @staticmethod
     def _valid_path_cmd(cmd):
@@ -572,7 +628,11 @@ class UpstashRedis:
         HDEL are spoken through the claim protocol (the connector
         rejects ``hsetnx``); every other command goes straight out as
         ``POST {base}/{cmd.lower()}/{seg}/{seg}...`` (see
-        :meth:`_path_send`)."""
+        :meth:`_path_send`). The path-safety guard lives in
+        :meth:`_path_send` -- the single chokepoint every path-wire
+        request (protocol internals included) passes through -- so it
+        applies to everything dispatched here too: an unsafe path
+        segment is never sent, whatever the entry point."""
         cmd = self._valid_path_cmd(cmd)
         op = cmd[0].upper()
         if op == "HSETNX":
@@ -586,79 +646,160 @@ class UpstashRedis:
         return self._path_send(cmd)
 
     def _path_hsetnx(self, h, f, v):
-        """Emulate ``HSETNX h f v`` on the path wire with an atomic claim
-        key (the Fly Sprites Upstash connector rejects ``hsetnx``).
+        """Emulate ``HSETNX h f v`` on the path wire with a content-hash
+        claim protocol (the Fly Sprites Upstash connector rejects
+        ``hsetnx``, and a raw value in a URL path segment is unsafe: the
+        observed gateway decodes ``%2F`` back to ``/`` *before* splitting
+        the path, so a value containing ``/`` would shift the argument
+        list and fail with HTTP 400; long values would hit URL limits).
 
-        The write-once decision is ``SET {claim} v NX`` -- a command the
-        connector supports atomically; the claim value is the exact field
-        value:
+        With ``d = sha256(v)`` (see :meth:`_content_digest`),
+        ``claim = {h}:claim:{f}`` (:meth:`_claim_key`) and
+        ``val(x) = {h}:val:{f}:{x}`` (:meth:`_val_key`):
 
-        * claim won (``SET ... NX`` -> ``"OK"``): ``HSET h f v``, return
-          1. A failure on that HSET raises :class:`SoulUnavailable` with
-          the claim already durable and the field *maybe* visible --
-          exactly like a torn real HSETNX. The next HSETNX attempt
-          (spritesoul's retry/reconcile paths re-issue it) loses the
-          claim and takes the repair lane below.
-        * claim lost (``SET ... NX`` -> null): a winner exists. ``GET
-          {claim}`` reads its value, ``HGET h f`` checks the field: if
-          the winner crashed between its claim and its HSET the field is
-          missing, and the repair ``HSET h f {claimed}`` finishes ITS
-          write -- the WINNER's immutable value, never ours -- so
-          concurrent repairs write identical bytes. Return 0. That is
-          real HSETNX's observable semantics: the crashed winner retrying
-          its own value gets 0 and finds its event byte-identical
-          (spritesoul's id comparison holds); a different writer gets 0,
-          reads the winner's event, and reports a fork.
-        * the claim vanishing between SET NX and GET cannot be looped
-          on: the whole protocol is retried ONCE (after a vanish a fresh
-          claim may legitimately win -- the field was nobody's), then
-          SoulUnavailable.
+        1. **Stage**: ``SET val(d) v`` -- the value is the LAST argument,
+           so it travels as the byte-exact request *body*, never in the
+           URL. Idempotent: identical content hashes to the same key and
+           re-stages identical bytes.
+        2. **Claim**: ``SET claim d NX`` -- only the hex digest rides in
+           the path; ``NX`` is the body, so the connector runs the
+           write-once decision atomically.
 
-        A field value different from its claim (only possible through
-        writes outside this protocol) is never touched: lost claim ->
-        0, write-once preserved.
+           * ``"OK"``: we own the field. ``HSET h f v`` (value again in
+             the body) -> return 1. A failure on that HSET raises
+             :class:`SoulUnavailable` with the claim and the staged value
+             still in place as the repair anchor -- exactly like a torn
+             real HSETNX; the next attempt takes the lost-claim lane below
+             and finishes the write.
+           * ``null``: lost -- a winner exists (step 3).
+           * anything else: :class:`SoulUnavailable` -- never a silently
+             misread decision.
+        3. **Lost**: ``w = GET claim``.
+
+           * ``w is None`` -- the claim vanished between our two commands
+             (e.g. a concurrent prune deleted it): retry the whole
+             protocol ONCE (after a vanish a fresh claim may legitimately
+             win -- the field was nobody's), then raise
+             :class:`SoulUnavailable`. Never loops.
+           * ``w == d`` -- our OWN earlier claim, a crashed winner
+             retrying its own value: if ``HGET h f`` is None, ``HSET h f
+             v`` finishes OUR write (identical bytes, so byte-identical
+             to what the crashed attempt staged). Return 0. ``val(d)`` is
+             NOT deleted: it is the winner's value key.
+           * ``w != d`` -- a different writer won. ``winner = GET
+             val(w)``; if the field is missing (the winner crashed between
+             its claim and its HSET), repair with ``HSET h f winner`` --
+             the WINNER's staged bytes, never ours, so concurrent repairs
+             write identical bytes. ``winner is None`` should never happen
+             in a well-formed store -- values are staged (step 1) *before*
+             the claim that names them -- but a store wiped underneath the
+             protocol leaves no honest repair, so it raises
+             :class:`SoulUnavailable`. Then ``DEL val(d)`` -- our own
+             unused staged value -- and return 0. A crash before that DEL
+             leaves an *orphan* val key: a harmless, documented leak -- val
+             keys are only ever read at the digest the protocol itself
+             stages, never guessed, and a later stage of the same content
+             reuses the same key with the same bytes.
+
+        The observable semantics are real HSETNX's: the crashed winner
+        retrying its own value gets 0 and finds its event byte-identical
+        (the id comparison spritesoul's ``_mirror_event`` does holds); a
+        different writer gets 0, reads the winner's event, and reports a
+        fork. A field value different from its claim (only possible
+        through writes outside this protocol) is never overwritten: a
+        lost claim repairs with the winner's bytes or nothing, never ours.
         """
+        if not h or not f or not v:
+            # Before ANY write: an empty hash/field can never be a path
+            # segment, an empty value would be a 0-byte body
+            # (indistinguishable from no body).
+            raise SoulUnavailable(
+                "HSETNX: hash, field and value must be non-empty")
+        if not (self._PATH_SEGMENT_RE.match(h)
+                and self._PATH_SEGMENT_RE.match(f)):
+            # Also before any write: h and f become path segments of the
+            # protocol's own HSET/HGET requests, so they must be
+            # path-safe (a SOUL_NAME with characters outside this set
+            # lands here with a clear message).
+            raise SoulUnavailable(
+                f"HSETNX: hash {h!r} / field {f!r} cannot become path "
+                f"segments (only [A-Za-z0-9_.:-] is path-safe); "
+                f"refusing to send")
         claim = self._claim_key(h, f)
+        d = self._content_digest(v)
+        val_d = self._val_key(h, f, d)
         for attempt in (0, 1):
-            won = self._path_send(["SET", claim, v, "NX"])
+            # 1. stage the value (idempotent: same content -> same key,
+            #    same bytes); the value never leaves the body.
+            self._path_send(["SET", val_d, v])
+            # 2. claim the field; only hex rides in the path, NX in the body
+            won = self._path_send(["SET", claim, d, "NX"])
             if won == "OK":
                 # We own the field. Make it visible; may raise (see
-                # above) -- the claim stays behind as the repair anchor.
+                # above) -- the claim and the staged value stay behind as
+                # the repair anchor.
                 self._path_send(["HSET", h, f, v])
                 return 1
             if won is not None:
                 raise SoulUnavailable(
                     f"unexpected SET NX result emulating HSETNX: {won!r}")
-            claimed = self._path_send(["GET", claim])
-            if claimed is None:
+            w = self._path_send(["GET", claim])
+            if w is None:
                 if attempt == 0:
                     continue  # bounded: exactly one retry of the protocol
                 raise SoulUnavailable(
                     f"claim key {claim} vanished during HSETNX emulation")
+            if w == d:
+                # Our own earlier claim: a crashed winner retrying. Finish
+                # OUR write if the field never became visible; keep val(d):
+                # it is the winner's (our) value key.
+                if self._path_send(["HGET", h, f]) is None:
+                    self._path_send(["HSET", h, f, v])
+                return 0
+            # A different writer won. Repair its torn write with ITS staged
+            # bytes -- never ours -- then drop our own unused stage.
+            winner = self._path_send(["GET", self._val_key(h, f, w)])
             if self._path_send(["HGET", h, f]) is None:
-                # The winner never finished its write: do it for it, with
-                # ITS value (concurrent repairs write identical bytes).
-                self._path_send(["HSET", h, f, claimed])
+                if winner is None:
+                    # Should not happen (values are staged before the claim
+                    # that names them) -- but a store wiped underneath the
+                    # protocol leaves no honest repair.
+                    raise SoulUnavailable(
+                        f"claim {claim} names value key "
+                        f"{self._val_key(h, f, w)} but it holds nothing; "
+                        f"cannot repair the winner's HSETNX")
+                self._path_send(["HSET", h, f, winner])
+            self._path_send(["DEL", val_d])
             return 0
 
     def _path_hdel(self, h, fields):
         """Emulate ``HDEL h f...`` on the path wire, keeping real-Redis
         semantics that a pruned field can be written again: the connector
-        supports ``hdel`` itself, and the per-field claim keys
-        (``{h}:claim:{f}``) are deleted right AFTER it, in one ``DEL``.
+        supports ``hdel`` itself, and the per-field protocol bookkeeping
+        keys are cleaned up right AFTER it, one field at a time (never a
+        multi-key DEL): ``GET {claim}``, ``DEL {claim}`` and -- when the
+        claim held a digest -- ``DEL {val(digest)}``.
 
-        HDEL first, DEL after: a crash in between leaves claims behind --
-        the conservative side, because spritesoul never HSETNXes below
-        the store's held window, so a stale claim is only ever observed
-        on a field nothing legitimately re-writes (and a lost claim
-        there merely repairs the old winner's value back in). A failure
-        on the DEL raises :class:`SoulUnavailable` -- the HDEL already
-        applied, so a retried HDEL is a no-op returning 0, and the DEL
-        runs again. Returns the HDEL result.
+        Order rationale: HDEL first, so a crash before any cleanup only
+        leaves bookkeeping keys behind. Then, per field, the claim is
+        deleted BEFORE its staged value: a crash after the ``DEL
+        {claim}`` but before the ``DEL {val}`` leaves only an orphan val
+        key, which is harmless (see :meth:`_path_hsetnx`). A crash between
+        the HDEL and the cleanup leaves claims behind -- the conservative
+        side: spritesoul never HSETNXes below the store's held window, so
+        a stale claim is only ever observed on a field nothing legitimately
+        re-writes, and a lost claim there merely repairs the old winner's
+        value back in. A failure on the cleanup raises
+        :class:`SoulUnavailable` -- the HDEL already applied, so a retried
+        HDEL is a no-op returning 0 and the cleanup runs again.
+        Returns the HDEL result.
         """
         result = self._path_send(["HDEL", h, *fields])
-        self._path_send(
-            ["DEL", *(self._claim_key(h, f) for f in fields)])
+        for f in fields:
+            w = self._path_send(["GET", self._claim_key(h, f)])
+            self._path_send(["DEL", self._claim_key(h, f)])
+            if w:
+                self._path_send(["DEL", self._val_key(h, f, w)])
         return result
 
     def _path_send(self, cmd):
@@ -668,26 +809,44 @@ class UpstashRedis:
         Every argument except the last is a percent-encoded path segment
         (``quote(str(a), safe="")``); with 2+ arguments the LAST argument is
         the raw request body instead of a segment, so keys stay in the path
-        (what the connector routes on) while big values stay out of the URL.
+        (what the connector routes on) while values -- arbitrary free text,
+        JSON, anything with ``/``, spaces or unicode -- stay out of the URL
+        entirely and travel as byte-exact bodies.
         With 0 or 1 arguments everything is in the path and no body is sent.
-        Rejected before any request is sent: an empty path-segment
-        argument, an empty LAST argument (its 0-byte body would be
-        indistinguishable from no body), and a URL httpx refuses to build
-        (:class:`httpx.InvalidURL`).
+
+        **Path-safety guard** (also covering :meth:`_execute_path` and the
+        HSETNX/HDEL protocol internals, which all send through here): the
+        command name and EVERY argument that would become a path segment
+        (all arguments except the last, when there is a body; all of them
+        when there is not) must match ``^[A-Za-z0-9_.:-]+$``. Anything else
+        raises :class:`SoulUnavailable`, naming the command, BEFORE any
+        request is sent -- so "arbitrary content in the URL" is impossible
+        by construction, and the gateway's decode-``%2F``-then-split
+        behavior can never shift an argument list. The (empty string is
+        subsumed: the pattern needs at least one character.)
+
+        Also rejected before any request is sent: an empty LAST argument
+        (its 0-byte body would be indistinguishable from no body) and a
+        URL httpx refuses to build (:class:`httpx.InvalidURL`).
         """
         cmd = self._valid_path_cmd(cmd)
-        op = cmd[0].upper()
+        name = cmd[0].upper()  # the command the error messages name
+        op = name
         args = [str(a) for a in cmd[1:]]
         adapt = None
         if op in self._PATH_TRANSLATIONS:
             # The Fly connector rejects this command; speak an allowed one.
             op, adapt = self._PATH_TRANSLATIONS[op]
+        if not self._PATH_SEGMENT_RE.match(op):
+            raise SoulUnavailable(
+                f"{name}: command name {op!r} cannot become a path segment")
         in_path = args[:-1] if len(args) >= 2 else args
         segments = []
         for a in in_path:
-            if a == "":
+            if not self._PATH_SEGMENT_RE.match(a):
                 raise SoulUnavailable(
-                    "empty-string argument cannot become a path segment")
+                    f"{name}: argument {a!r} cannot become a path segment "
+                    f"(only [A-Za-z0-9_.:-] is path-safe); refusing to send")
             segments.append(quote(a, safe=""))
         if len(args) >= 2 and args[-1] == "":
             raise SoulUnavailable(

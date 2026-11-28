@@ -45,52 +45,96 @@ and only accepts per-command paths:
   **HKEYS is rejected**, so the path wire transparently emulates it with
   `hgetall` and extracts the field names client-side.
 * **HSETNX is rejected too** (verified on the real connector: HTTP 403),
-  so the path wire emulates it with an atomic **claim key**:
+  so the path wire emulates it with an atomic **content-hash claim**
+  protocol. A raw value can never ride in a URL path segment: verified
+  live, the gateway percent-decodes `%2F` back to `/` **before** splitting
+  the path, so a value containing `/` shifts the argument list and fails
+  with HTTP 400 `ERR syntax error` (and long values would hit URL
+  limits) — values travel as byte-exact request **bodies** (verified with
+  JSON containing `/`, quotes, spaces, `%` and unicode). With
+  `d = sha256(v)`, `claim = {h}:claim:{f}` and `val(x) = {h}:val:{f}:{x}`:
 
   ```
   HSETNX h f v          (path wire)
-  -> SET  {h}:claim:{f}  v    NX     <- the write-once decision:
-  |                                      the connector runs this atomically
-  |- won  ("OK"):     HSET h f v            -> return 1
-  `- lost (null):     GET  {claim}          -> the winner's value
-                      HGET h f
-                      `- field missing (the winner crashed between its
-                         claim and its HSET): HSET h f {claimed} -- a
-                         repair with the WINNER'S OWN VALUE, never the
-                         caller's; concurrent repairs write identical
-                         bytes                          -> return 0
+  -> SET  val(d)  v               <- stage: v is the LAST arg -> the BODY;
+  |                                  idempotent (same content -> same bytes)
+  -> SET  claim  d      NX        <- claim: only hex in the path, NX in the
+  |                                  body; the connector runs it ATOMICALLY
+  |- won  ("OK"):     HSET h f v      (v in body)               -> return 1
+  |                     `- an HSET failure raises SoulUnavailable; the
+  |                        claim + staged value stay as the repair anchor,
+  |                        and the next attempt finishes the write below
+  `- lost (null):     GET claim -> w
+       w is None    -> retry the WHOLE protocol once (after a concurrent
+                       prune deleted the claim, a fresh one may
+                       legitimately win), then raise SoulUnavailable
+       w == d       -> our own earlier claim (a crashed winner retrying
+                       its own value): HSET h f v if the field is missing
+                       -> return 0; val(d) is KEPT (it is the winner's
+                       own value key)
+       w != d       -> a different writer won: winner = GET val(w); if
+                       the field is missing, repair with HSET h f
+                       {winner} -- the WINNER'S OWN staged bytes, never
+                       the caller's, so concurrent repairs write
+                       identical bytes -- then DEL val(d), our unused
+                       stage                                           -> return 0
   ```
 
-  The observable semantics are real HSETNX's: a crashed winner retrying its
-  own value gets `0` and finds its event byte-identical (the id comparison
-  `_mirror_event` does holds); a different writer gets `0`, reads the
-  winner's event, and reports a fork. A claim key that vanishes between the
-  `SET ... NX` and the `GET` (it existed, now it does not) retries the whole
-  protocol once — after a vanish a fresh claim may legitimately win — then
-  raises `SoulUnavailable`; it never loops. A failure between a won claim
-  and its `HSET` also raises: the claim stays behind as the repair anchor,
-  and the next attempt takes the lost-claim lane and finishes the write.
+  Crash recovery, exercised at **every** command window of the protocol
+  (stage, claim, HSET, lost-claim repair, the loser's DEL): the final field
+  always equals the **claim winner's** bytes and is never overwritten. A
+  winner crashing before its claim leaves no claim, so any retry wins
+  fresh; after the claim, the claim names the winner's digest and every
+  later writer repairs with the winner's staged bytes. A loser crashing
+  before its final `DEL val(d)` — or a winner crashing anywhere after
+  staging — leaves an **orphan** `val` key: harmless and documented,
+  because val keys are only ever read at the digest the protocol itself
+  staged, never guessed, and a later stage of the same content reuses the
+  same key with the same bytes. A torn claim whose `val(w)` was wiped from
+  underneath the protocol has no honest repair left and raises
+  `SoulUnavailable` instead of writing the caller's bytes (it should not
+  happen in a well-formed store: values are staged *before* the claim
+  that names them).
 
-* **HDEL** goes out as itself, and the pruned fields' claim keys
-  (`{h}:claim:{f}`) are deleted right AFTER it — so a pruned field can be
-  written again, like on real Redis. A crash between the HDEL and the DEL
-  leaves claims behind, the conservative side: spritesoul never HSETNXes
-  below the store's held window, so a stale claim is only ever observed on
-  a field nothing legitimately re-writes (and a lost claim there merely
-  repairs the old winner's value back in).
+  The observable semantics are real HSETNX's: the crashed winner retrying
+  its own value gets `0` and finds its event byte-identical (the id
+  comparison `_mirror_event` does holds); a different writer gets `0`,
+  reads the winner's event, and reports a fork.
 
-Claim keys are plain string keys *outside* the events hash: they never
-appear in the hash's `HGETALL`/`HKEYS` results.
+* **HDEL** goes out as itself, and each pruned field's bookkeeping keys
+  are cleaned up right AFTER it, one field at a time (never a multi-key
+  DEL): `GET {claim}`, `DEL {claim}` and — when the claim held a digest —
+  `DEL {val(digest)}`. A pruned field can therefore be written again,
+  like on real Redis (verified live: a fresh claim wins after the old one
+  was deleted). The claim is always deleted before its staged value, so a
+  crash between the two leaves only a harmless orphan val key; a crash
+  between the HDEL and the whole cleanup leaves claims behind — the
+  conservative side, since spritesoul never HSETNXes below the store's
+  held window, so a stale claim is only ever observed on a field nothing
+  legitimately re-writes (and a lost claim there merely repairs the old
+  winner's value back in).
+
+Claim and value keys are plain string keys *outside* the events hash: they
+never appear in the hash's `HGETALL`/`HKEYS` results.
+
+**Path-safety guard.** On the path wire the command name and every
+argument that would become a URL path segment must match
+`[A-Za-z0-9_.:-]+` (keys `soul:<name>:...`, seq numbers, `0`/`-1`, `NX`
+and hex digests all do). Anything else — spaces, slashes, quotes,
+unicode, an empty string — raises `SoulUnavailable` naming the command
+**before any request is sent**, so free text and JSON values can only
+ever travel as request bodies: "arbitrary content in the URL" is
+impossible by construction, and the gateway's decode-`%2F`-then-split
+behavior can never shift an argument list.
 
 Invalid input on the path wire — a non-list command, an empty or blank
-command name, an empty path-segment argument, or an empty LAST argument
-(a 0-byte body is indistinguishable from no body) — raises
-`SoulUnavailable` before any request is sent.
+command name, an argument that cannot become a path segment, or an empty
+LAST argument (a 0-byte body is indistinguishable from no body) — raises
+`SoulUnavailable` before any request is sent. Bad input to `pipeline()`
+on the path wire raises `SoulUnavailable` too, never `TypeError`, so a
+soul maps it to DEGRADED like every other store failure.
 
-**`"auto"`** (default) decides deterministically, with no network probe:
-`"path"` if the base URL's path contains `/v1/gateway/` (a Sprites gateway
-URL), else `"json"`. An explicit `wire=` always wins. The decided wire is
-exposed read-only as `store.wire_mode`.
+
 
 On either wire a non-200 response surfaces the server's `{"error": ...}`
 text in the `SoulUnavailable` message.

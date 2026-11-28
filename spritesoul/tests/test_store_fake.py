@@ -51,6 +51,26 @@ def test_hsetnx_write_once():
     assert s.execute(["HGET", "h", "f"]) == "first"
 
 
+def test_set_supports_only_plain_and_nx():
+    """SET k v and SET k v NX are the only supported forms (the path
+    wire's claim protocol speaks exactly these). Any other trailing
+    option raises -- never a silent plain SET that ignores the option
+    (the emulator maps the error to a 200 {"error"} -> SoulUnavailable,
+    like a real connector-side syntax error)."""
+    s = FakeRedis()
+    assert s.execute(["SET", "k", "v"]) == "OK"
+    assert s.execute(["SET", "k2", "v", "NX"]) == "OK"
+    assert s.execute(["SET", "k2", "other", "NX"]) is None  # exists -> null
+    assert s.execute(["GET", "k2"]) == "v"  # untouched by the lost NX
+    with pytest.raises(SoulUnavailable):
+        s.execute(["SET", "k", "v", "EX", "10"])  # unsupported option
+    with pytest.raises(SoulUnavailable):
+        s.execute(["SET", "k", "v", "XX"])  # not NX
+    with pytest.raises(SoulUnavailable):
+        s.execute(["SET", "k"])  # wrong arg count
+    assert s.execute(["GET", "k"]) == "v"  # nothing above changed it
+
+
 def test_list_commands():
     s = FakeRedis()
     assert s.execute(["RPUSH", "l", "a", "b"]) == 2
