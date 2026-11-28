@@ -153,7 +153,8 @@ export function renderMemory(refs, vm) {
   refs.memoryBoot.textContent = m.bootText;
   refs.memoryBackend.textContent = m.backendText;
   refs.rollbackAlert.hidden = !m.showAlert;
-  refs.rollbackWhen.textContent = vm.rollback.detectedAtText ? `at ${vm.rollback.detectedAtText}` : '';
+  const when = vm.rollback.detectedAtText;
+  refs.rollbackWhen.textContent = when && when !== '—' ? `at ${when}` : '';
   fillList(refs.rollbackLost, m.showAlert ? m.lostLines : [], '');
   fillList(refs.lessonsList, m.lessons, 'No lessons yet. Nobody has rolled him back.');
 }

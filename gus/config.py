@@ -85,7 +85,8 @@ class Config:
         so restoring GUS_HOME (a simulated checkpoint restore) does not roll it back."""
         if self.soul_store_file is not None:
             return self.soul_store_file
-        return self.home.parent / f"{self.home.name}-external-memory.json"
+        home = self.home.expanduser().resolve()  # GUS_HOME=. must not put the store inside it
+        return home.parent / f"{home.name}-external-memory.json"
 
     @property
     def pantry_dir(self) -> Path:

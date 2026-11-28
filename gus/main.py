@@ -107,11 +107,11 @@ class GusState:
         result = await asyncio.to_thread(self.memory.reconcile)
         self._last_beat = self.clock()
         await self._after_reconcile(result)
-        self._load_history()
+        await self._load_history()
 
-    def _load_history(self) -> None:
+    async def _load_history(self) -> None:
         try:
-            remembered = self.memory.chat_history(HISTORY_LIMIT)
+            remembered = await asyncio.to_thread(self.memory.chat_history, HISTORY_LIMIT)
         except Exception:  # noqa: BLE001 - history is cosmetic; never block startup
             logger.exception("could not load chat history from memory")
             return
@@ -151,15 +151,23 @@ class GusState:
             return
         self._last_beat = now
         if self.memory.degraded:
-            was_empty = not self.history
             result = await asyncio.to_thread(self.memory.reconcile, retry=True)
             if result.kind != "DEGRADED":
                 logger.info("memory back: %s", result.kind)
                 await self._after_reconcile(result)
-                if was_empty:
-                    self._load_history()
+                # External memory is authoritative again: reload so turns erased by a
+                # rollback (found only now) and turns from before the outage show up.
+                await self._load_history()
         else:
             await asyncio.to_thread(self.memory.heartbeat)
+
+    async def shutdown(self) -> None:
+        """Let a pending rollback lesson finish (bounded), then release the store client."""
+        if self._background:
+            await asyncio.wait(set(self._background), timeout=5.0)
+        for task in list(self._background):
+            task.cancel()
+        await asyncio.to_thread(self.memory.close)
 
     def memory_context(self) -> dict[str, Any]:
         return {
@@ -303,6 +311,7 @@ def create_app(
             await task
         except asyncio.CancelledError:
             pass
+        await gus.shutdown()
 
     app = FastAPI(title="Uncle Gus", version="0.1.0", lifespan=lifespan)
     app.state.gus = gus

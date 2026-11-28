@@ -135,12 +135,20 @@ class Memory:
         return ok
 
     def refresh_lessons(self) -> None:
-        if self.soul.degraded:
-            return  # keep the last known lessons on screen
         with self._lock:
+            if self.soul.degraded:
+                return  # keep the last known lessons on screen
             lessons = self.soul.lessons(limit=10)
-        if not self.soul.degraded:  # a failed read degrades the soul and returns []
-            self.lessons_cache = list(lessons)
+            if not self.soul.degraded:  # a failed read degrades the soul and returns []
+                self.lessons_cache = list(lessons)
+
+    def close(self) -> None:
+        close = getattr(self._store, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                logger.exception("closing the memory store failed")
 
     # -- reads -----------------------------------------------------------------
 

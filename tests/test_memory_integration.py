@@ -304,3 +304,67 @@ def test_store_down_at_boot_is_degraded_not_fatal(tmp_path):
         assert state["memory"]["boot"] == "DEGRADED"
         assert state["mood"] != "SHOOK"
         assert _chat(client, "still there?")["reply"]
+
+
+def test_history_load_runs_off_the_event_loop(tmp_path):
+    """Review M2 #4: store reads during startup/recovery must not block the loop."""
+    cfg = _cfg(tmp_path)
+    memory = Memory(cfg)
+    on_loop = []
+    real = memory.chat_history
+
+    def spy(limit=50):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)  # called synchronously inside the event loop thread
+        except RuntimeError:
+            on_loop.append(False)  # worker thread (asyncio.to_thread)
+        return real(limit)
+
+    memory.chat_history = spy
+    with make_client(cfg, memory=memory) as client:
+        client.get("/api/state")
+    assert on_loop and not any(on_loop)
+
+
+def test_rollback_found_after_degraded_boot_reloads_history(tmp_path):
+    """Review M2 #5: boot DEGRADED on a restored disk; when the store returns, the
+    rollback is detected and the erased turns appear in history (flagged lost)."""
+    from spritesoul import FakeRedis
+
+    cfg = _cfg(tmp_path, heartbeat_s=0.0)
+    store = FlakyStore(FakeRedis())
+
+    async def run():
+        gus = GusState(cfg, memory=Memory(cfg, store=store))
+        await gus.startup()
+        await gus.chat("Before checkpoint")
+        return gus
+
+    asyncio.run(run())
+    snap = _checkpoint(cfg, tmp_path)
+
+    async def more():
+        gus = GusState(cfg, memory=Memory(cfg, store=store))
+        await gus.startup()
+        await gus.chat("Erased by the restore")
+
+    asyncio.run(more())
+    _restore(cfg, snap)
+
+    async def after_restore():
+        store.down = True
+        gus = GusState(cfg, memory=Memory(cfg, store=store))
+        await gus.startup()
+        assert gus.build_state()["degraded"] is True
+        assert gus.build_state()["mood"] != "SHOOK"
+        store.down = False
+        await gus.maintain_memory()
+        state = gus.build_state()
+        assert state["degraded"] is False
+        assert state["mood"] == "SHOOK" and state["rollback"]["detected"] is True
+        users = [(m["text"], m["lost"]) for m in gus.history if m["role"] == "user"]
+        assert ("Erased by the restore", True) in users
+        assert ("Before checkpoint", False) in users
+
+    asyncio.run(after_restore())
