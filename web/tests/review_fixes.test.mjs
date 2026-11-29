@@ -4,16 +4,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHttpAdapter, CHAT_TIMEOUT_MS } from '../api.js';
 
-const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+// M4B: the dashboard stylesheet (style.css) is gone; the shared [hidden] rule lives in styles/base.css.
+const css = readFileSync(new URL('../styles/base.css', import.meta.url), 'utf8');
 
-test('[hidden] beats component display rules (wake banner, mock toolbar, typing indicator)', () => {
+test('[hidden] beats component display rules (base.css)', () => {
   assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/);
-});
-
-test('steam plumes only animate when HEATED', () => {
-  const base = css.match(/\n\.steam-plume\s*\{[^}]*\}/)[0];
-  assert.doesNotMatch(base, /animation/);
-  assert.match(css, /data-mood="HEATED"\] \.steam-plume\s*\{[^}]*riseSteam/);
 });
 
 function fakeFetch(status, body, seen) {

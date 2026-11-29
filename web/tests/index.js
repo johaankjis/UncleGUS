@@ -6,3 +6,5 @@ import './mock_and_api.test.mjs';
 import './review_fixes.test.mjs';
 import './room.test.mjs';
 import './contract.test.mjs';
+import './panels.test.mjs';
+import './scene.test.mjs';
