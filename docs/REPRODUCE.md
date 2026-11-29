@@ -26,15 +26,40 @@ node scripts/web_build.mjs --check    # web/build.json freshness
 
 ## 3. Offline rehearsal (fake Sprite, no network)
 
+Each rehearsal gets its own fake Sprite (one fake Gus, one journal directory). `setup` prints
+`{"soul": ..., "gateway": ...}` for the fake Upstash; the commands below read them from it.
+
+M3A proofs (`validate_m3a.py`; P1 fails by design offline, because there is no `*.sprites.app` URL):
+
 ```bash
 export FAKE_SPRITE_ROOT=$(mktemp -d)
-scripts/sprite/rehearsal/fake_sprite.py setup --connector
-python3 scripts/sprite/validate_m3a.py --sprite <any-name> --soul <soul-name> \
-    --gateway <upstash-gateway-url> --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --yes-real-restore
-python3 scripts/sprite/demo_m5.py --sprite <any-name> --soul <soul-name> \
-    --gus-home /home/sprite/.gus-demo --gateway <upstash-gateway-url> \
-    --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --allow-rest-fallback --yes-real-restore
+SETUP=$(scripts/sprite/rehearsal/fake_sprite.py setup --connector)
+SOUL=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["soul"])' <<<"$SETUP")
+GW=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["gateway"])' <<<"$SETUP")
+python3 scripts/sprite/validate_m3a.py --sprite rehearsal --soul "$SOUL" --gateway "$GW" \
+    --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --yes-real-restore
 scripts/sprite/rehearsal/fake_sprite.py teardown
+```
+
+M5 demo (`demo_m5.py`, D1-D12). Mirror the real layout: the demo soul's journal lives in
+`/home/sprite/.gus-demo` (`FAKE_GUS_HOME`, a host path inside `$FAKE_SPRITE_ROOT/home`), and the validated soul's journal must exist in
+`/home/sprite/.gus` (D1 aborts without it). The rehearsal brain is canned, so tool steps use
+`--allow-rest-fallback` and are labelled "REST FALLBACK (not the LLM)"; D9b (wording) WARNs.
+
+```bash
+export FAKE_SPRITE_ROOT=$(mktemp -d)
+export FAKE_GUS_HOME="$FAKE_SPRITE_ROOT/home/.gus-demo"   # = /home/sprite/.gus-demo on the fake Sprite
+SETUP=$(scripts/sprite/rehearsal/fake_sprite.py setup --connector)
+SOUL=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["soul"])' <<<"$SETUP")
+GW=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["gateway"])' <<<"$SETUP")
+mkdir -p "$FAKE_SPRITE_ROOT/home/.gus"     # the fake Sprite's /home/sprite is $FAKE_SPRITE_ROOT/home
+echo '{"seq": 1, "id": "validated-1", "kind": "chat"}' > "$FAKE_SPRITE_ROOT/home/.gus/journal.jsonl"
+python3 scripts/sprite/demo_m5.py --sprite rehearsal --soul "$SOUL" \
+    --gus-home /home/sprite/.gus-demo --keep-home /home/sprite/.gus --gateway "$GW" \
+    --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --allow-rest-fallback --yes-real-restore \
+    --evidence "$FAKE_SPRITE_ROOT/m5-rehearsal.md"
+scripts/sprite/rehearsal/fake_sprite.py teardown
+unset FAKE_SPRITE_ROOT FAKE_GUS_HOME
 ```
 
 The rehearsal exercises the scripts end to end on one machine; it is **not** Sprites validation.
@@ -75,6 +100,9 @@ python3 scripts/sprite/demo_m5.py --sprite <sprite-name> --soul gus_demo_<stamp>
 ```
 
 * Without `--yes-real-restore` it prints the plan and runs only read-only checks.
+* Only the `--evidence` files (`.md` + `.json`) are redacted (gateway URLs, the `*.sprites.app`
+  suffix and the org name). The live terminal output is **not**: never `tee` it into the repo,
+  and read the evidence files before committing them.
 * With `--yes-real-restore` it performs exactly one real `sprite checkpoint create`, chats through `POST /api/chat`, runs a real `sprite restore`, and asserts the D1–D12 proofs (rollback detection, recovered memory, `already_done` duplicate prevention).
 * Evidence lands in `docs/evidence/m5-<stamp>.md` + `.json`, with gateway URLs, the `*.sprites.app` suffix and the org name redacted.
 
