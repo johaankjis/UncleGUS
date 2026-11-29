@@ -9,37 +9,37 @@
 // planningView(), every change through actions.plan (both adapters). No
 // fabricated guests, no fake "sent". While delivery is mock the book says
 // so, loudly: "Mock mail — nothing really sent".
+//
+// NOTE on inputs: every <input> this book uses is created ONCE at boot
+// (while the book is hidden) and never re-parented; guest rows only contain
+// regular elements (spans/buttons). Reparenting or creating <input>
+// elements dynamically crashes the fontless headless Chromium used for the
+// browser checks (SkFontMgr FATAL), so the assign-dish editor is a shared,
+// pre-created control driven by the row buttons.
 
 import { el, setText } from './pixel.js';
 import { createBookFrame } from './frame.js';
 import { planningView, inviteResultLine } from './helpers.js';
 
 function guestRow(guest, { onAssignDish, onRemove }) {
-  const dishInput = el('input', {
-    className: 'plan-input plan-dish-input',
-    type: 'text',
-    maxlength: '60',
-    'aria-label': `Dish for ${guest.name}`,
-    placeholder: 'dish…',
-  });
-  dishInput.value = guest.dish || '';
-  const setDish = el('button', {
-    className: 'pixel-btn pixel-btn-parchment plan-mini-btn',
+  const chip = el('span', {
+    className: `invite-chip invite-${guest.chip.state}`,
+    'data-state': guest.chip.state,
+  }, guest.chip.label);
+  const assignBtn = el('button', {
+    className: 'pixel-btn pixel-btn-parchment plan-mini-btn plan-assign-btn',
     type: 'button',
-    title: `Assign the dish for ${guest.name}`,
-    onclick: () => onAssignDish(guest, dishInput.value),
-  }, 'set');
+    title: `Assign or change the dish for ${guest.name}`,
+    'aria-label': `Assign or change the dish for ${guest.name}`,
+    onclick: () => onAssignDish(guest),
+  }, 'dish…');
   const removeBtn = el('button', {
     className: 'pixel-btn pixel-btn-parchment plan-mini-btn plan-remove-btn',
     type: 'button',
     title: `Remove ${guest.name} from the plan`,
     'aria-label': `Remove ${guest.name} from the plan`,
     onclick: () => onRemove(guest),
-  }, '✕');
-  const chip = el('span', {
-    className: `invite-chip invite-${guest.chip.state}`,
-    'data-state': guest.chip.state,
-  }, guest.chip.label);
+  }, 'remove');
   return el(
     'li',
     { className: 'guest-row plan-guest-row', dataset: { guestId: guest.id } },
@@ -48,15 +48,18 @@ function guestRow(guest, { onAssignDish, onRemove }) {
       guest.emailMasked
         ? el('span', { className: 'guest-email plan-email-masked' }, guest.emailMasked)
         : null,
+      guest.dish
+        ? el('span', { className: 'guest-dish' }, `— ${guest.dish}`)
+        : el('span', { className: 'guest-dish plan-no-dish' }, '— no dish yet'),
       chip),
-    el('div', { className: 'plan-guest-controls' }, dishInput, setDish, removeBtn),
+    el('div', { className: 'plan-guest-controls' }, assignBtn, removeBtn),
   );
 }
 
 export function createPlanningBook({ store, panels, actions }) {
   const frame = createBookFrame({ panelId: 'planning', onClose: () => panels.close() });
 
-  // ---- left page: guest list + add-guest form --------------------------------
+  // ---- left page: guest list + dish editor + add-guest form ------------------
   const guestCount = el('span', { className: 'page-count' }, '—');
   const deliveryBadge = el(
     'span',
@@ -65,6 +68,49 @@ export function createPlanningBook({ store, panels, actions }) {
   );
   const guestList = el('ul', { className: 'guest-list plan-guest-list', 'aria-label': 'Guest list' });
   const guestsEmpty = el('p', { className: 'plan-empty-state', hidden: true });
+
+  // the shared assign-dish editor: pre-created, filled by the row buttons
+  let dishGuest = null; // {id, name} of the guest the dish is for
+  const dishForLabel = el('span', { className: 'input-label' }, 'Dish');
+  const dishInput = el('input', {
+    className: 'plan-input', type: 'text', maxlength: '60',
+    id: 'plan-dish-input', placeholder: 'pecan pie',
+    'aria-label': 'The dish this guest brings',
+  });
+  const dishSetBtn = el('button', {
+    className: 'pixel-btn pixel-btn-gold plan-mini-btn', type: 'button',
+  }, 'Set the dish');
+  const dishBar = el('div', { className: 'plan-form plan-dish-bar', hidden: true },
+    dishForLabel, dishInput, dishSetBtn);
+
+  function openDishEditor(guest) {
+    dishGuest = { id: guest.id, name: guest.name };
+    setText(dishForLabel, `Dish for ${guest.name}`);
+    dishInput.value = guest.dish || '';
+    dishBar.hidden = false;
+    dishInput.focus();
+  }
+
+  async function submitDish() {
+    if (!dishGuest) return;
+    showError(null);
+    const result = await actions.plan.assignDish(dishGuest.id, dishInput.value.trim());
+    if (!result.ok) showError(result.error);
+    dishGuest = null;
+    dishBar.hidden = true;
+    refresh();
+  }
+  dishSetBtn.addEventListener('click', () => submitDish());
+  dishInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitDish();
+  });
+
+  async function removeGuest(guest) {
+    showError(null);
+    const result = await actions.plan.removeGuest(guest.id);
+    if (!result.ok) showError(result.error);
+    refresh();
+  }
 
   const nameInput = el('input', {
     className: 'plan-input', type: 'text', maxlength: '60',
@@ -76,7 +122,7 @@ export function createPlanningBook({ store, panels, actions }) {
     id: 'plan-guest-email', placeholder: 'lisa@example.com (optional)',
     'aria-label': 'Guest email, optional',
   });
-  const dishInput = el('input', {
+  const newGuestDishInput = el('input', {
     className: 'plan-input', type: 'text', maxlength: '60',
     id: 'plan-guest-dish', placeholder: 'pecan pie (optional)',
     'aria-label': 'Dish they bring, optional',
@@ -89,7 +135,7 @@ export function createPlanningBook({ store, panels, actions }) {
   async function submitAddGuest() {
     const name = nameInput.value;
     const email = emailInput.value.trim();
-    const dish = dishInput.value.trim();
+    const dish = newGuestDishInput.value.trim();
     showError(null);
     addBtn.disabled = true;
     try {
@@ -97,7 +143,7 @@ export function createPlanningBook({ store, panels, actions }) {
       if (result.ok) {
         nameInput.value = '';
         emailInput.value = '';
-        dishInput.value = '';
+        newGuestDishInput.value = '';
       } else {
         showError(result.error);
       }
@@ -107,7 +153,7 @@ export function createPlanningBook({ store, panels, actions }) {
     }
   }
   addBtn.addEventListener('click', () => submitAddGuest());
-  for (const input of [nameInput, emailInput, dishInput]) {
+  for (const input of [nameInput, emailInput, newGuestDishInput]) {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') submitAddGuest();
     });
@@ -116,20 +162,6 @@ export function createPlanningBook({ store, panels, actions }) {
   function showError(message) {
     setText(planError, message || '');
     planError.hidden = !message;
-  }
-
-  async function assignDish(guest, dish) {
-    showError(null);
-    const result = await actions.plan.assignDish(guest.id, dish);
-    if (!result.ok) showError(result.error);
-    refresh();
-  }
-
-  async function removeGuest(guest) {
-    showError(null);
-    const result = await actions.plan.removeGuest(guest.id);
-    if (!result.ok) showError(result.error);
-    refresh();
   }
 
   frame.left.scroll.append(
@@ -142,13 +174,14 @@ export function createPlanningBook({ store, panels, actions }) {
       deliveryBadge,
       guestList,
       guestsEmpty,
+      dishBar,
       el('div', { className: 'plan-form', 'aria-label': 'Add a guest' },
         el('label', { className: 'input-label', for: 'plan-guest-name' }, 'Name'),
         nameInput,
         el('label', { className: 'input-label', for: 'plan-guest-email' }, 'Email (optional)'),
         emailInput,
         el('label', { className: 'input-label', for: 'plan-guest-dish' }, 'Dish (optional)'),
-        dishInput,
+        newGuestDishInput,
         planError,
         addBtn),
     ),
@@ -286,15 +319,15 @@ export function createPlanningBook({ store, panels, actions }) {
     setText(deliveryBadge, 'Mock mail — nothing really sent');
 
     // Cache-guarded: a poll fires every ~1.5s while the book is open, and
-    // rebuilding the rows would eat whatever the user is typing into the
-    // per-guest dish inputs. Rebuild only when the plan data really changed.
+    // rebuilding the rows on every poll would flicker. Rebuild only when
+    // the plan data really changed.
     const planKey = JSON.stringify(view.guestRows);
     if (guestList.dataset.key !== planKey) {
       guestList.dataset.key = planKey;
       guestList.replaceChildren();
       if (view.guestRows.length) {
         for (const row of view.guestRows) {
-          guestList.append(guestRow(row, { onAssignDish: assignDish, onRemove: removeGuest }));
+          guestList.append(guestRow(row, { onAssignDish: openDishEditor, onRemove: removeGuest }));
         }
         guestsEmpty.hidden = true;
       } else {

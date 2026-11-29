@@ -33,6 +33,7 @@ export function startApp(doc = document) {
   let lastWakePollAt = 0;
   let history = [];
   let msgCounter = 0;
+  let lastRestoreCount = -1; // M3B: re-pull history when a new restore appears
 
   function setHistory(next) {
     history = next;
@@ -78,6 +79,14 @@ export function startApp(doc = document) {
     currentMood = vm ? vm.mood : currentMood;
     // Contract (M1): DROWSY stops polling until the user wakes Gus.
     drowsyPaused = currentMood === 'DROWSY';
+    // M3B: a new stored restore means turns may be marked recovered in
+    // /api/history now -- refresh the history once per new restore.
+    const restoreCount = Array.isArray(state.rollback_history) ? state.rollback_history.length : 0;
+    if (restoreCount !== lastRestoreCount) {
+      const isFirstPoll = lastRestoreCount === -1;
+      lastRestoreCount = restoreCount;
+      if (!isFirstPoll || restoreCount > 0) loadInitialHistory();
+    }
   }
 
   async function pollStateOnce() {

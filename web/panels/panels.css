@@ -1039,3 +1039,6 @@
   background: rgba(59, 42, 29, 0.05);
   border-left: 6px solid var(--c-frost);
 }
+
+.plan-guest-controls { justify-content: flex-end; }
+.plan-dish-bar { padding: 8px 10px; }
