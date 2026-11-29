@@ -7,7 +7,9 @@
 # Does NOT create the Sprite (do that explicitly: `sprite create --skip-console <name>`).
 # Ships the code with `git archive` + `sprite file push` (no git push needed); the
 # tarball carries DEPLOYED_SHA so the Sprite can report exactly what runs.
-# Optional env: REDIS_WIRE (auto|path|json), REDIS_PIPELINE (auto|on|off), OLLAMA_GATEWAY, GUS_MODEL, SPRITE_BIN,
+# Optional env: REDIS_WIRE (auto|path|json), REDIS_PIPELINE (auto|on|off), SPRITE_BIN,
+#               OLLAMA_GATEWAY + GUS_MODEL (both, or neither: Gus's LLM brain via the Ollama connector;
+#               run preflight_ollama.py on the Sprite first), GUS_LLM_TIMEOUT (seconds),
 #               GUS_RESET=1 (wipe the Sprite's local journal first; pair with a NEW SOUL_NAME).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -15,6 +17,9 @@ SPRITE_BIN="${SPRITE_BIN:-sprite}"
 : "${SPRITE:?SPRITE (the Sprite name) is required}"
 : "${REDIS_GATEWAY:?REDIS_GATEWAY (Upstash connector gateway URL) is required}"
 : "${SOUL_NAME:?SOUL_NAME is required, e.g. gus_m3a_<timestamp>}"
+if [ -n "${OLLAMA_GATEWAY:-}" ] && [ -z "${GUS_MODEL:-}" ]; then
+  echo "OLLAMA_GATEWAY is set but GUS_MODEL is not: pick a model from preflight_ollama.py (GET /api/tags)" >&2; exit 2
+fi
 SHA="$(git rev-parse "${1:-HEAD}")"
 command -v "$SPRITE_BIN" >/dev/null || { echo "sprite CLI not found (curl -fsSL https://sprites.dev/install.sh | sh)" >&2; exit 1; }
 
@@ -26,7 +31,7 @@ tar -rf "$WORK/app.tar" -C "$WORK" DEPLOYED_SHA
 gzip -9 "$WORK/app.tar"
 ls -l "$WORK/app.tar.gz"
 
-for v in "$REDIS_GATEWAY" "$SOUL_NAME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}"; do
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${GUS_LLM_TIMEOUT:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}"; do
   case "$v" in *,*) echo "env value contains a comma (sprite exec --env is comma-separated): $v" >&2; exit 2 ;; esac
 done
 # Helper scripts come from the same commit as the app, not from the working tree.
@@ -34,6 +39,8 @@ mkdir -p "$WORK/helpers"
 for f in install_on_sprite.sh preflight_gateway.py soul_inspect.py; do
   git show "$SHA:scripts/sprite/$f" > "$WORK/helpers/$f"
 done
+# Optional helper (absent from commits before M4B).
+git show "$SHA:scripts/sprite/preflight_ollama.py" > "$WORK/helpers/preflight_ollama.py" 2>/dev/null || rm -f "$WORK/helpers/preflight_ollama.py"
 
 echo "== check the Sprite exists (this script never creates one)"
 "$SPRITE_BIN" exec -s "$SPRITE" --no-stdin -- true
@@ -43,9 +50,13 @@ echo "== push"
 "$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/install_on_sprite.sh" /home/sprite/install_on_sprite.sh
 "$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/preflight_gateway.py" /home/sprite/preflight_gateway.py
 "$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/soul_inspect.py" /home/sprite/soul_inspect.py
+if [ -f "$WORK/helpers/preflight_ollama.py" ]; then
+  "$SPRITE_BIN" file push -s "$SPRITE" "$WORK/helpers/preflight_ollama.py" /home/sprite/preflight_ollama.py
+fi
 
 echo "== install + register service"
 ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_WIRE=${REDIS_WIRE:-auto},REDIS_PIPELINE=${REDIS_PIPELINE:-auto},GUS_RESET=${GUS_RESET:-0}"
-if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENVS="${ENVS},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
+if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENVS="${ENVS},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL}"; fi
+if [ -n "${GUS_LLM_TIMEOUT:-}" ]; then ENVS="${ENVS},GUS_LLM_TIMEOUT=${GUS_LLM_TIMEOUT}"; fi
 "$SPRITE_BIN" exec -s "$SPRITE" --no-stdin --env "$ENVS" -- bash /home/sprite/install_on_sprite.sh
 echo "deployed $SHA to $SPRITE (soul: $SOUL_NAME)"
