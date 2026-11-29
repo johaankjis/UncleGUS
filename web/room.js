@@ -11,6 +11,7 @@ import {
   walkFrame,
   walkBob,
   GUS_STRIDE,
+  GUS_SIT_SWITCH,
   RAY_STRIDE,
   WAKING_MS,
 } from './scene/movement.js';
@@ -122,6 +123,21 @@ export function selectGusAnimation(state = {}) {
  * keep their existing animations; GROGGY (just back from the sofa) and a DROWSY Gus
  * who has not left yet use the standing yawn row instead of any couch frames.
  */
+/**
+ * Pure per-mood animation for Gus SEATED on his dining chair (CONTENT, STUFFED): the
+ * original gus_seated front frames (drawn mirrored so he faces the table).
+ * CONTENT: eyes open, an occasional glance and chuckle. STUFFED: drowsy, hands on the
+ * belly, the odd burp behind his hand. Frames 0 (back view), 6 (asleep with Zzz) and
+ * the couch-only rows are never used here.
+ */
+export const GUS_DINE_REWIND_FRAME = 8; // startled, hand to his head
+export function selectGusDineAnimation(mood) {
+  if (mood === 'STUFFED') {
+    return { key: 'STUFFED', mood, sheet: 'gus_seated', frames: [4, 5, 4, 5, 10, 5], fps: 1.2, placement: 'gus_table', isSeated: true };
+  }
+  return { key: 'CONTENT', mood, sheet: 'gus_seated', frames: [2, 2, 11, 2, 3, 2], fps: 0.9, placement: 'gus_table', isSeated: true };
+}
+
 export function selectGusTableAnimation(mood) {
   if (mood === 'GROGGY' || mood === 'DROWSY') {
     return {
@@ -1124,6 +1140,38 @@ export function createRoomRenderer({
   function drawGus(targetCtx, gus, nowMs, isRewinding, frozen) {
     const standScale = SCALES.gus_standing;
     const onSofaPose = gus.pose === 'lying' || gus.pose === 'waking' || gus.pose === 'sit_up';
+
+    // Dining chair (CONTENT / STUFFED): the original gus_seated frames, mirrored to face
+    // the table, hip on the cushion. The chair's front post (runtime occluder) covers him.
+    if (gus.pose === 'dine') {
+      const seat = SEATS.gus_table;
+      let frame;
+      if (isRewinding) frame = GUS_DINE_REWIND_FRAME; // startled in his chair; no jump to standing
+      else {
+        const anim = selectGusDineAnimation(gus.mood);
+        frame = frozen ? anim.frames[0] : computeAnimationFrame(anim.frames, anim.fps, nowMs, { loop: true });
+      }
+      // Settling: the last part of the transition eases the hip in from the chair's side.
+      const k = Math.min(1, Math.max(0, (gus.dineT - GUS_SIT_SWITCH) / (1 - GUS_SIT_SWITCH)));
+      const ease = 1 - k * k * (3 - 2 * k);
+      drawFrame(targetCtx, 'gus_seated', frame, gus.seatX + Math.round(ease * 34), gus.seatY - Math.round(ease * 14), {
+        scale: seat.scale || SCALES.gus_seated,
+        flip: Boolean(seat.flip),
+        anchor: seat.hip,
+      });
+      return;
+    }
+    if (gus.pose === 'sit_turn') {
+      // First part of sitting down / last part of standing up: he turns toward the
+      // table and steps from beside the chair to the seat's edge.
+      const seat = SEATS.gus_table;
+      const k = Math.min(1, gus.dineT / GUS_SIT_SWITCH);
+      const e = k * k * (3 - 2 * k);
+      const fx = gus.standX + (seat.stepPoint[0] - gus.standX) * e;
+      const fy = gus.standY + (seat.stepPoint[1] - gus.standY) * e;
+      drawFrame(targetCtx, 'gus_standing', 0, fx, fy + Math.round(e * 10), { scale: standScale, flip: true });
+      return;
+    }
 
     if (!onSofaPose) {
       if (isRewinding) {

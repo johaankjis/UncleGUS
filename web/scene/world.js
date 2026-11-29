@@ -34,7 +34,7 @@ export const OBSTACLES = Object.freeze({
 
 // ---------------------------------------------------------------- waypoints + walk graph
 export const WAYPOINTS = Object.freeze({
-  gus_dining: [846, 552], // Gus standing at the right end of the table
+  gus_dining: [822, 622], // beside Gus's cushion chair (foreground right): he steps onto it from here
   rug_hub: [905, 500], // open rug between the table and the sofa
   sofa_front: [1005, 478], // TV side of the sofa: where Gus climbs on / gets off
   ray_tv: [925, 436], // Ray's idle spot, watching the TV
@@ -58,9 +58,16 @@ export const EDGES = Object.freeze([
 // names the foreground layer that must cover the character; `depthY` is the
 // floor y used for depth sorting.
 export const SEATS = Object.freeze({
+  // Gus's dining chair: the vacant cushion chair at the foreground-right end of the
+  // table. Its seat faces the table end, the backrest is on the camera side, so Gus
+  // sits facing left (gus_seated frames mirrored) with the backrest's front post drawn
+  // over him (occluder chair_e2_post). `point` is his hip on the cushion; `hip` is
+  // the hip in UNFLIPPED gus_seated frame px; `stepPoint` is where his feet are when
+  // he turns to sit down.
   gus_table: {
-    owner: 'gus', kind: 'stand', point: [846, 552], approach: 'gus_dining', chair: null,
-    flip: false, occluder: null, pose: 'stand', depthY: 552,
+    owner: 'gus', kind: 'sit', point: [735, 654], approach: 'gus_dining', chair: 'chair_e2',
+    flip: true, occluder: 'chair_e2_post', pose: 'gus_dine', depthY: 690, scale: 1.4,
+    hip: [40, 117], stepPoint: [792, 636],
   },
   sofa: {
     owner: 'gus', kind: 'lie', point: [1114, 524], approach: 'sofa_front', chair: 'sofa',
@@ -90,10 +97,15 @@ export const IDLE_SPOTS = Object.freeze({
 // table top just below the far edge (hides the legs of whoever sits on the far-side
 // chairs); `table_left` is the same for the head-of-table chair and stops before the
 // pie sprite (x >= 372) so the animated pie is never covered; `table_far` stops at
-// x = 790 so it never cuts into Gus standing at the right end of the table.
+// x = 752 and its lower-right edge stays above y ~508 so it never cuts into Gus standing
+// beside, or seated on, his chair at the table's right end.
 export const OCCLUDERS = Object.freeze({
-  table_far: [[470, 346], [790, 496], [790, 516], [700, 558], [470, 451]],
+  table_far: [[470, 346], [752, 478], [752, 500], [700, 519], [470, 451]],
   table_left: [[234, 420], [366, 363], [366, 480]],
+  // backrest frame of Gus's cushion chair (it is on the camera side of the seat): front
+  // post, top rail and back post as one inverted-U, so the gaps between the slats stay
+  // open and Gus shows through them when seated, and standing behind it when HEATED
+  chair_e2_post: [[745, 518], [822, 514], [822, 720], [805, 720], [805, 563], [761, 566], [761, 736], [745, 736]],
 });
 
 // Character scales (constant, no perspective). Gus standing is 2.15 on gus_standing.
@@ -103,6 +115,7 @@ export const SCALES = Object.freeze({
   gus_standing: 2.15,
   family_standing: 1.55,
   family_seated: 1.3,
+  gus_seated: 1.4, // seated art is drawn larger than gus_standing: 1.4 keeps his head size close
 });
 export const TARGET_HEIGHT = Object.freeze({
   gus_walk: 188, // matches gus_standing at 2.15

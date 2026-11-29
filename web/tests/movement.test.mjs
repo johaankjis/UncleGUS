@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import {
   createMovement,
   moodTarget,
+  moodDines,
   mulberry32,
   walkFrame,
   walkBob,
@@ -18,10 +19,15 @@ import {
   GUS_STRIDE,
   RAY_SCHEDULE,
   MAX_STEP_MS,
+  GUS_SIT_MS,
+  GUS_SIT_SWITCH,
+  DINE_MOODS,
 } from '../scene/movement.js';
-import { WAYPOINTS, SEATS, segmentKey } from '../scene/world.js';
+import { WAYPOINTS, SEATS, OBSTACLES, OCCLUDERS, segmentKey, pointInPolygon } from '../scene/world.js';
 import {
   selectGusTableAnimation,
+  selectGusDineAnimation,
+  GUS_DINE_REWIND_FRAME,
   resolvePoseFrames,
   seatPointForFrame,
   DEFAULT_POSES,
@@ -91,7 +97,7 @@ describe('movement: mood -> target', () => {
   it('DROWSY: walks from the table to the sofa, lies down, then sleeps lying (never upright)', () => {
     const clock = { t: 0 };
     const m = createMovement({ seed: 3, now: 0 });
-    m.setMood('CONTENT');
+    m.setMood('HEATED'); // standing beside his chair (the seated case is tested below)
     run(m, clock, 200);
     m.setMood('DROWSY');
     const snaps = runUntil(m, clock, (s) => s.gus.phase === 'sleep');
@@ -128,15 +134,24 @@ describe('movement: mood -> target', () => {
     assertNoTeleport(snaps, 'gus', 6);
   });
 
-  it('keeps the four table moods at the table with their existing animations', () => {
+  it('keeps the four table moods at the table: CONTENT/STUFFED seated, HEATED/SHOOK standing', () => {
     const clock = { t: 0 };
     const m = createMovement({ seed: 5, now: 0 });
     for (const mood of ['CONTENT', 'STUFFED', 'HEATED', 'SHOOK']) {
       m.setMood(mood);
-      const snaps = run(m, clock, 400);
-      assert.equal(snaps.at(-1).gus.phase, 'table');
-      assert.equal(snaps.at(-1).gus.pose, 'mood');
-      assert.equal(selectGusTableAnimation(mood).sheet, 'gus_standing');
+      const snaps = run(m, clock, 2600);
+      const g = snaps.at(-1).gus;
+      if (moodDines(mood)) {
+        assert.equal(g.phase, 'seated');
+        assert.equal(g.pose, 'dine');
+        assert.deepEqual([g.x, g.y], SEATS.gus_table.point);
+        assert.equal(selectGusDineAnimation(mood).sheet, 'gus_seated');
+      } else {
+        assert.equal(g.phase, 'table');
+        assert.equal(g.pose, 'mood');
+        assert.deepEqual([g.x, g.y], WAYPOINTS.gus_dining);
+        assert.equal(selectGusTableAnimation(mood).sheet, 'gus_standing');
+      }
     }
     assert.deepEqual(selectGusTableAnimation('HEATED').frames, [8, 9, 10, 11]);
     assert.deepEqual(selectGusTableAnimation('SHOOK').frames, [20, 21, 16, 17, 18, 22, 23]);
@@ -150,7 +165,7 @@ describe('movement: re-targeting never teleports', () => {
   it('turns around mid-path when the mood changes, from the current position', () => {
     const clock = { t: 0 };
     const m = createMovement({ seed: 7, now: 0 });
-    m.setMood('CONTENT');
+    m.setMood('HEATED');
     m.setMood('DROWSY');
     const out = run(m, clock, 900);
     const mid = out.at(-1).gus;
@@ -175,14 +190,14 @@ describe('movement: re-targeting never teleports', () => {
       m.setMood(mood);
       all.push(...run(m, clock, holds[i]));
     });
-    all.push(...runUntil(m, clock, (s) => s.gus.phase === 'table'));
+    all.push(...runUntil(m, clock, (s) => s.gus.phase === 'seated')); // STUFFED: seated
     assertNoTeleport(all, 'gus', 6);
     assertNoTeleport(all, 'ray', maxStepPx(RAY_SPEED));
   });
 
   it('caps a long frame gap (hidden tab) instead of jumping across the room', () => {
     const m = createMovement({ seed: 2, now: 0 });
-    m.setMood('CONTENT');
+    m.setMood('HEATED'); // standing start: this test is about walking
     m.setMood('DROWSY');
     const a = m.update(16).gus;
     const b = m.update(60016).gus; // one minute later in a single frame
@@ -193,7 +208,7 @@ describe('movement: re-targeting never teleports', () => {
   it('flips facing only when a segment starts or he turns around', () => {
     const clock = { t: 0 };
     const m = createMovement({ seed: 4, now: 0 });
-    m.setMood('CONTENT');
+    m.setMood('HEATED'); // standing start: this test is about walking
     m.setMood('DROWSY');
     const snaps = runUntil(m, clock, (s) => s.gus.phase === 'lie_down');
     let flips = 0;
@@ -214,7 +229,7 @@ describe('movement: rewind has priority', () => {
   it('pauses Gus and Ray for as long as the VHS rewind is active', () => {
     const clock = { t: 0 };
     const m = createMovement({ seed: 9, now: 0 });
-    m.setMood('CONTENT');
+    m.setMood('HEATED'); // standing start: this test is about walking
     m.setMood('DROWSY');
     m.triggerRayTrip();
     const before = run(m, clock, 800).at(-1);
@@ -328,7 +343,7 @@ describe('movement: segment reservation', () => {
   it('makes the second character wait at the waypoint until the segment is free', () => {
     const clock = { t: 0 };
     const m = createMovement({ seed: 12, now: 0 });
-    m.setMood('CONTENT');
+    m.setMood('HEATED');
     // Gus is about to walk gus_dining -> rug_hub; pretend Ray already holds that segment.
     const key = segmentKey('gus_dining', 'rug_hub');
     assert.equal(m._reservations.reserve(key, 'ray'), true);
@@ -367,7 +382,7 @@ describe('movement: Gus hotspot and head anchor follow his live position', () =>
   it('tracks him every frame while he walks and when he lies down', () => {
     const clock = { t: 0 };
     const m = createMovement({ seed: 14, now: 0 });
-    m.setMood('CONTENT');
+    m.setMood('HEATED');
     const atTable = m.getGusHotspot();
     assert.equal(atTable.placement, 'gus_table');
     assert.equal(atTable.x, WAYPOINTS.gus_dining[0] - 88);
@@ -430,5 +445,131 @@ describe('movement: walk cadence and asset hooks', () => {
       legacy: true,
     });
     assert.equal(seatPointForFrame(null, 'ray_table').legacy, true);
+  });
+});
+
+describe('movement: Gus sits on his dining chair (CONTENT / STUFFED)', () => {
+  it('assigns him the vacant cushion chair at the foreground-right end of the table', () => {
+    const seat = SEATS.gus_table;
+    assert.equal(seat.kind, 'sit');
+    assert.equal(seat.chair, 'chair_e2');
+    assert.equal(seat.flip, true, 'mirrored: the seated frames face right, the table is to his left');
+    assert.ok(pointInPolygon(seat.point, OBSTACLES.chair_e2), 'hip point is on that chair');
+    assert.equal(seat.occluder, 'chair_e2_post');
+    assert.ok(OCCLUDERS.chair_e2_post, 'the chair post is drawn over him');
+    for (const [key, s] of Object.entries(SEATS)) {
+      if (key !== 'gus_table') assert.notEqual(s.chair, 'chair_e2', `${key} does not share his chair`);
+    }
+    assert.deepEqual(DINE_MOODS, ['CONTENT', 'STUFFED']);
+  });
+
+  it('walks from the sofa to the chair, then sits down without a jump', () => {
+    const clock = { t: 0 };
+    const m = createMovement({ seed: 4, now: 0 });
+    m.setMood('DROWSY');
+    run(m, clock, 300);
+    m.setMood('CONTENT');
+    const snaps = runUntil(m, clock, (s) => s.gus.phase === 'seated');
+    const phases = [...new Set(snaps.map((s) => s.gus.phase))];
+    assert.deepEqual(phases, ['waking', 'get_up', 'walk', 'table', 'sit_down', 'seated']);
+    const poses = new Set(snaps.map((s) => s.gus.pose));
+    assert.ok(poses.has('sit_turn') && poses.has('dine'));
+    const end = snaps.at(-1).gus;
+    assert.deepEqual([end.x, end.y], SEATS.gus_table.point);
+    assert.equal(end.dineT, 1);
+    assert.equal(end.depthY, SEATS.gus_table.depthY);
+    assertNoTeleport(snaps, 'gus', 6);
+    // the sit transition itself lasts GUS_SIT_MS
+    const sitting = snaps.filter((s) => s.gus.phase === 'sit_down');
+    assert.ok(Math.abs(sitting.length * STEP - GUS_SIT_MS) <= 2 * STEP);
+  });
+
+  it('stays seated through CONTENT <-> STUFFED, stands for HEATED, returns to the sofa for DROWSY', () => {
+    const clock = { t: 0 };
+    const m = createMovement({ seed: 9, now: 0 });
+    m.setMood('CONTENT');
+    assert.equal(m.getSnapshot().gus.phase, 'seated', 'first placement: already seated');
+    m.setMood('STUFFED');
+    const stuffed = run(m, clock, 3000);
+    assert.ok(stuffed.every((s) => s.gus.phase === 'seated' && s.gus.pose === 'dine'));
+    m.setMood('HEATED');
+    const heated = runUntil(m, clock, (s) => s.gus.phase === 'table');
+    assert.deepEqual([...new Set(heated.map((s) => s.gus.phase))], ['stand_up', 'table']);
+    assert.deepEqual([heated.at(-1).gus.x, heated.at(-1).gus.y], WAYPOINTS.gus_dining);
+    assert.equal(heated.at(-1).gus.pose, 'mood');
+    m.setMood('CONTENT');
+    const resit = run(m, clock, GUS_SIT_MS + 200);
+    assert.equal(resit.at(-1).gus.phase, 'seated');
+    m.setMood('DROWSY');
+    const toSofa = runUntil(m, clock, (s) => s.gus.phase === 'sleep');
+    assert.deepEqual([...new Set(toSofa.map((s) => s.gus.phase))], ['stand_up', 'table', 'walk', 'lie_down', 'sleep']);
+    assertNoTeleport([...stuffed, ...heated, ...resit, ...toSofa], 'gus', 6);
+  });
+
+  it('moves the hotspot and speech-bubble anchor with him onto the chair', () => {
+    const clock = { t: 0 };
+    const m = createMovement({ seed: 2, now: 0 });
+    m.setMood('HEATED');
+    const standing = m.getGusHotspot();
+    const standingHead = m.getGusHeadAnchor();
+    assert.equal(standing.isSeated, false);
+    m.setMood('CONTENT');
+    let prev = standing;
+    runUntil(m, clock, (s) => {
+      const r = m.getGusHotspot();
+      assert.deepEqual(r, gusHotspotFromSnapshot(s.gus));
+      assert.deepEqual(m.getGusHeadAnchor(), gusHeadFromSnapshot(s.gus));
+      assert.ok(Math.abs(r.x - prev.x) <= 6 && Math.abs(r.y - prev.y) <= 6, 'the rect glides, never jumps');
+      prev = r;
+      return s.gus.phase === 'seated';
+    });
+    const seated = m.getGusHotspot();
+    const head = m.getGusHeadAnchor();
+    const [hx, hy] = SEATS.gus_table.point;
+    assert.equal(seated.isSeated, true);
+    assert.ok(seated.x <= hx - 50 && seated.x + seated.w >= hx + 20, 'covers him on the chair');
+    assert.ok(seated.y < hy - 100 && seated.y + seated.h > hy, 'from his head to below the hip');
+    assert.ok(head.y < seated.y, 'bubble anchor above his head');
+    assert.ok(head.y > standingHead.y, 'seated head is lower than standing head');
+    assert.equal(seated.placement, 'gus_table', 'no couch pan-follow is triggered');
+  });
+
+  it('uses only the original gus_seated front frames for dining, never the back view or Zzz frame', () => {
+    for (const mood of DINE_MOODS) {
+      const a = selectGusDineAnimation(mood);
+      assert.equal(a.sheet, 'gus_seated');
+      for (const f of a.frames) {
+        assert.ok(f >= 1 && f <= 11, 'a gus_seated frame');
+        assert.ok(f !== 0 && f !== 6, 'not the back view / sleeping Zzz frame');
+      }
+    }
+    assert.notDeepEqual(selectGusDineAnimation('CONTENT').frames, selectGusDineAnimation('STUFFED').frames);
+    assert.equal(GUS_DINE_REWIND_FRAME, 8);
+    assert.ok(GUS_SIT_SWITCH > 0 && GUS_SIT_SWITCH < 1);
+  });
+
+  it('reduced motion: appears seated (or standing for HEATED) without transitions', () => {
+    const m = createMovement({ seed: 1, now: 0 });
+    m.setMood('DROWSY');
+    m.update(16, { reducedMotion: true });
+    m.setMood('STUFFED');
+    let s = m.update(32, { reducedMotion: true });
+    assert.equal(s.gus.phase, 'seated');
+    assert.deepEqual([s.gus.x, s.gus.y], SEATS.gus_table.point);
+    m.setMood('HEATED');
+    s = m.update(48, { reducedMotion: true });
+    assert.equal(s.gus.phase, 'table');
+    assert.deepEqual([s.gus.x, s.gus.y], WAYPOINTS.gus_dining);
+  });
+
+  it('rewind pauses him in his chair', () => {
+    const m = createMovement({ seed: 1, now: 0 });
+    m.setMood('CONTENT');
+    m.setMood('HEATED');
+    const before = m.update(100, { rewinding: true });
+    const after = m.update(2000, { rewinding: true });
+    assert.equal(before.gus.phase, 'seated');
+    assert.equal(after.gus.phase, 'seated');
+    assert.deepEqual([after.gus.x, after.gus.y], SEATS.gus_table.point);
   });
 });

@@ -3,7 +3,8 @@
 // Gus is driven by the backend mood (the six moods keep their meaning):
 //   DROWSY           -> walk to the sofa, lie down, sleep (breathing + Zzz)
 //   GROGGY           -> wake, stretch, sit up, stand, walk back to the table
-//   CONTENT/STUFFED/HEATED/SHOOK -> at the table with the mood's animation
+//   CONTENT/STUFFED  -> sits on his dining chair (cushion chair, foreground right)
+//   HEATED/SHOOK     -> stands beside that chair with the mood's animation
 // Cousin Ray idles by the TV and, at bounded seeded-random intervals, walks to his
 // table chair, sits and eats, then walks back. Lisa and June stay on their chairs.
 //
@@ -35,6 +36,10 @@ export const LIE_DOWN_MS = 1500; // sofa_front (standing) -> lying
 export const WAKING_MS = 1700; // eyes open + stretch while still lying
 export const GET_UP_MS = 1500; // lying -> sitting up -> standing at sofa_front
 export const RAY_SIT_MS = 500; // stand <-> sit transition at the chair
+export const GUS_SIT_MS = 1100; // beside the chair (standing) <-> seated on the cushion
+export const GUS_SIT_SWITCH = 0.45; // sitT where the standing frame becomes the seated one
+/** Moods in which Gus sits on his dining chair; the other table moods stand beside it. */
+export const DINE_MOODS = Object.freeze(['CONTENT', 'STUFFED']);
 export const FACING_THRESHOLD = 6; // |dx| below this keeps the previous facing
 
 export const RAY_SCHEDULE = Object.freeze({
@@ -50,6 +55,9 @@ const UPRIGHT_HOTSPOT = { dx: -88, dy: -204, w: 176, h: 210 };
 const LYING_HOTSPOT = { dx: -105, dy: -82, w: 210, h: 135 };
 const UPRIGHT_HEAD = { dx: 0, dy: -214 };
 const LYING_HEAD = { dx: 54, dy: -70 };
+// Seated on the dining chair, relative to the hip point (gus_seated mirrored, scale 1.4).
+const SEATED_HOTSPOT = { dx: -74, dy: -140, w: 113, h: 167 };
+const SEATED_HEAD = { dx: -13, dy: -148 };
 
 /** Deterministic 32-bit PRNG (mulberry32): same seed -> same sequence. */
 export function mulberry32(seed) {
@@ -66,6 +74,11 @@ export function mulberry32(seed) {
 /** Where a mood sends Gus: the sofa for DROWSY, the table for everything else. */
 export function moodTarget(mood) {
   return mood === 'DROWSY' ? 'sofa' : 'table';
+}
+
+/** True when the mood keeps Gus seated on his dining chair (CONTENT, STUFFED). */
+export function moodDines(mood) {
+  return DINE_MOODS.includes(mood);
 }
 
 const smooth = (t) => {
@@ -177,6 +190,20 @@ function clampRect(r, world) {
 
 /** Gus's clickable rect in room space for a movement snapshot (follows him live). */
 export function gusHotspotFromSnapshot(gus, world = { width: 1376, height: 768 }) {
+  if (gus.dineT > 0) {
+    const d = smooth(gus.dineT);
+    return clampRect(
+      {
+        x: lerp(gus.standX + UPRIGHT_HOTSPOT.dx, gus.seatX + SEATED_HOTSPOT.dx, d),
+        y: lerp(gus.standY + UPRIGHT_HOTSPOT.dy, gus.seatY + SEATED_HOTSPOT.dy, d),
+        w: Math.round(lerp(UPRIGHT_HOTSPOT.w, SEATED_HOTSPOT.w, d)),
+        h: Math.round(lerp(UPRIGHT_HOTSPOT.h, SEATED_HOTSPOT.h, d)),
+        placement: gus.placement,
+        isSeated: gus.dineT >= 0.5,
+      },
+      world
+    );
+  }
   const k = smooth(gus.sofaT || 0);
   const sx = gus.sofaT > 0 ? gus.standX : gus.x;
   const sy = gus.sofaT > 0 ? gus.standY : gus.y;
@@ -197,6 +224,15 @@ export function gusHotspotFromSnapshot(gus, world = { width: 1376, height: 768 }
 
 /** Point right above Gus's head (speech bubble + Zzz origin) for a snapshot. */
 export function gusHeadFromSnapshot(gus) {
+  if (gus.dineT > 0) {
+    const d = smooth(gus.dineT);
+    return {
+      x: Math.round(lerp(gus.standX + UPRIGHT_HEAD.dx, gus.seatX + SEATED_HEAD.dx, d)),
+      y: Math.round(lerp(gus.standY + UPRIGHT_HEAD.dy, gus.seatY + SEATED_HEAD.dy, d)),
+      placement: gus.placement,
+      isSeated: gus.dineT >= 0.5,
+    };
+  }
   const k = smooth(gus.sofaT || 0);
   const sx = gus.sofaT > 0 ? gus.standX : gus.x;
   const sy = gus.sofaT > 0 ? gus.standY : gus.y;
@@ -232,6 +268,7 @@ export function createMovement({
   const reservations = createReservations();
   const sofaSeat = seats.sofa;
   const raySeat = seats.ray_table;
+  const dineSeat = seats.gus_table;
   const TABLE_NODE = seats.gus_table.approach;
   const SOFA_NODE = sofaSeat.approach;
   const RAY_HOME = idleSpots.ray_tv.waypoint;
@@ -243,8 +280,9 @@ export function createMovement({
 
   const gus = {
     walker: createWalker('gus', TABLE_NODE, GUS_SPEED, world),
-    phase: 'table', // table | walk | lie_down | sleep | waking | get_up
+    phase: 'table', // table | sit_down | seated | stand_up | walk | lie_down | sleep | waking | get_up
     sofaT: 0, // 0 = standing at sofa_front, 1 = lying on the sofa
+    sitT: 0, // 0 = standing beside the dining chair, 1 = seated on it
     phaseMs: 0,
     mood: 'CONTENT',
     moodSet: false,
@@ -275,7 +313,9 @@ export function createMovement({
     } else {
       walkerJump(gus.walker, TABLE_NODE, world, reservations);
       gus.sofaT = 0;
-      setGusPhase('table');
+      const dine = moodDines(gus.mood);
+      gus.sitT = dine ? 1 : 0;
+      setGusPhase(dine ? 'seated' : 'table');
     }
   }
 
@@ -294,10 +334,33 @@ export function createMovement({
     gus.phaseMs += dt;
     switch (gus.phase) {
       case 'table':
+        gus.sitT = 0;
         if (want === 'sofa') {
           walkerSetGoal(w, SOFA_NODE, world);
           setGusPhase('walk');
+        } else if (moodDines(gus.mood)) {
+          setGusPhase('sit_down');
         }
+        break;
+      case 'sit_down':
+        if (want === 'sofa' || !moodDines(gus.mood)) {
+          setGusPhase('stand_up');
+          break;
+        }
+        gus.sitT = Math.min(1, gus.sitT + dt / GUS_SIT_MS);
+        if (gus.sitT >= 1) setGusPhase('seated');
+        break;
+      case 'seated':
+        gus.sitT = 1;
+        if (want === 'sofa' || !moodDines(gus.mood)) setGusPhase('stand_up');
+        break;
+      case 'stand_up':
+        if (want !== 'sofa' && moodDines(gus.mood)) {
+          setGusPhase('sit_down');
+          break;
+        }
+        gus.sitT = Math.max(0, gus.sitT - dt / GUS_SIT_MS);
+        if (gus.sitT <= 0) setGusPhase('table'); // the table case walks on to the sofa if needed
         break;
       case 'walk': {
         const goal = want === 'sofa' ? SOFA_NODE : TABLE_NODE;
@@ -401,8 +464,11 @@ export function createMovement({
     const onSofa = gus.phase === 'lie_down' || gus.phase === 'sleep' || gus.phase === 'waking' || gus.phase === 'get_up';
     const k = onSofa ? smooth(gus.sofaT) : 0;
     const [lx, ly] = sofaSeat.point;
+    const dining = gus.phase === 'sit_down' || gus.phase === 'seated' || gus.phase === 'stand_up';
+    const dineT = dining ? gus.sitT : 0;
     let pose = 'stand';
     if (gus.phase === 'table') pose = 'mood';
+    else if (dining) pose = gus.phase === 'seated' || dineT >= GUS_SIT_SWITCH ? 'dine' : 'sit_turn';
     else if (gus.phase === 'walk') pose = w.moving ? 'walk' : 'stand';
     else if (gus.phase === 'sleep') pose = 'lying';
     else if (gus.phase === 'waking') pose = 'waking';
@@ -416,21 +482,26 @@ export function createMovement({
       // sit_up progress: 0 = sitting upright (frame "sitting"), 1 = rolled down (almost lying)
       sitUpT: Math.min(1, Math.max(0, (gus.sofaT - 0.3) / 0.68)),
       sofaT: onSofa ? gus.sofaT : 0,
+      dineT,
+      seatX: dineSeat.point[0],
+      seatY: dineSeat.point[1],
       phaseMs: gus.phaseMs,
-      x: lerp(w.x, lx, k),
-      y: lerp(w.y, ly, k),
+      // Body position: feet when upright, the lying centre on the sofa, the hip when seated
+      // on the dining chair (blended through the sit transition, never a jump).
+      x: dining ? lerp(w.x, dineSeat.point[0], smooth(dineT)) : lerp(w.x, lx, k),
+      y: dining ? lerp(w.y, dineSeat.point[1], smooth(dineT)) : lerp(w.y, ly, k),
       standX: w.x,
       standY: w.y,
       lieX: lx,
       lieY: ly,
-      depthY: onSofa && gus.sofaT >= 0.3 ? sofaSeat.depthY : w.y,
+      depthY: onSofa && gus.sofaT >= 0.3 ? sofaSeat.depthY : dineT >= GUS_SIT_SWITCH ? dineSeat.depthY : w.y,
       dist: w.dist,
       dir: w.movingUp ? 'back' : 'front',
       facingLeft: w.facingLeft,
       moving: gus.phase === 'walk' && w.moving,
       waiting: w.waiting,
-      seat: onSofa ? 'sofa' : gus.phase === 'table' ? 'gus_table' : null,
-      occluder: onSofa ? sofaSeat.occluder : null,
+      seat: onSofa ? 'sofa' : gus.phase === 'table' || dining ? 'gus_table' : null,
+      occluder: onSofa ? sofaSeat.occluder : dining ? dineSeat.occluder : null,
       placement: onSofa && gus.sofaT >= 0.5 ? 'gus_couch' : 'gus_table',
       segment: w.seg,
       at: w.at,
@@ -499,7 +570,8 @@ export function createMovement({
     if (paused) return getSnapshot();
     if (reducedMotion) {
       const want = moodTarget(gus.mood);
-      const settled = want === 'sofa' ? gus.phase === 'sleep' : gus.phase === 'table';
+      const settled =
+        want === 'sofa' ? gus.phase === 'sleep' : gus.phase === (moodDines(gus.mood) ? 'seated' : 'table');
       if (!settled) snapGus(want);
       simMs += elapsed;
       stepRay(elapsed, true);
