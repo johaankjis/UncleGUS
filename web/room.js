@@ -16,7 +16,11 @@ export const NOTEBOOK_RECALL_DURATION_MS = 2600; // Duration of notebook open/gl
 
 /**
  * Pure mapping from Gus's state (`mood` and `activity`) to the sprite animation descriptor.
- * - DROWSY and GROGGY (or activity `on_couch` / `waking`) use `gus_seated` at `gus_couch`.
+ * - DROWSY and GROGGY (or activity `on_couch` / `waking`) sit on the couch (`gus_couch`).
+ *   The sofa is seen from BEHIND (the backrest faces the camera, the seat faces the TV),
+ *   so they use ONLY the rear-facing frames of `gus_rear`: 0 (back view), 3 (back view,
+ *   head turn), 11 (back view, arms up cheering). Front-facing frames (1,2,4-10) must
+ *   never appear on the couch, and `gus_seated` is never mixed into couch animations.
  * - CONTENT, STUFFED, HEATED, SHOOK use distinct rows of `gus_standing` at `gus_table`.
  */
 export function selectGusAnimation(state = {}) {
@@ -28,9 +32,11 @@ export function selectGusAnimation(state = {}) {
     return {
       key: 'DROWSY',
       mood: rawMood,
-      sheet: 'gus_seated',
-      row: 1,
-      frames: [4, 5, 6, 7],
+      sheet: 'gus_rear',
+      row: 0,
+      // Asleep on the sofa, seen from behind: single back-view frame. The slow 1-room-pixel
+      // breathing bob (~3 s period) and the drifting pixel "Z" glyphs are drawn by the renderer.
+      frames: [0],
       fps: 2.0,
       placement: 'gus_couch',
       isSeated: true,
@@ -41,10 +47,12 @@ export function selectGusAnimation(state = {}) {
     return {
       key: 'GROGGY',
       mood: rawMood,
-      sheet: 'gus_seated',
-      row: 2,
-      frames: [8, 9, 10, 11],
-      fps: 3.0,
+      sheet: 'gus_rear',
+      row: 0,
+      // "Watching TV" from behind: mostly back view (frame 0), a head turn (frame 3),
+      // then arms up cheering (frame 11) — 2 fps loop, rear-facing frames only.
+      frames: [0, 0, 0, 0, 3, 0, 0, 0, 11, 11],
+      fps: 2.0,
       placement: 'gus_couch',
       isSeated: true,
     };
@@ -294,7 +302,86 @@ export function computeAnimationFrame(frames, fps, nowMs, { loop = true, startMs
   return frames[idx];
 }
 
+// Ambient family characters (no AI, no state coupling, not clickable): each holds its
+// base frame most of the time and occasionally plays a short gesture. Periods and
+// phases are all different (7 s / 9 s / 11 s) so they never animate in lock-step.
+export const FAMILY_IDLE = Object.freeze({
+  aunt_lisa: {
+    sheet: 'family_seated',
+    placement: 'aunt_lisa',
+    base: 0,
+    frames: [0, 1, 2, 3, 4, 5], // family_seated row 0 = Aunt Lisa frames 0-5
+    periodMs: 7000,
+    phaseMs: 1500,
+    gesture: [1, 2, 3, 2],
+  },
+  grandma_june: {
+    sheet: 'family_seated',
+    placement: 'grandma_june',
+    base: 12,
+    frames: [12, 13, 14, 15, 16, 17], // family_seated row 2 = Grandma June frames 12-17
+    periodMs: 9000,
+    phaseMs: 4300,
+    gesture: [14, 15, 16],
+  },
+  cousin_ray: {
+    sheet: 'family_standing',
+    placement: 'cousin_ray',
+    base: 4,
+    frames: [4, 5, 6, 7], // family_standing row 1 = Cousin Ray frames 4-7
+    periodMs: 11000,
+    phaseMs: 7800,
+    gesture: [6, 7, 6],
+  },
+});
+export const FAMILY_IDLE_GESTURE_MS = 1400; // short gesture window inside each period
+
+/**
+ * Pure per-character ambient idle frame for the family, deterministic from `nowMs`.
+ * Holds the base frame except during a short gesture window once per character period.
+ * `opts.reducedMotion` (also used during VHS rewind) freezes everyone on the base frame.
+ */
+export function familyIdleFrame(name, nowMs, { reducedMotion = false } = {}) {
+  const cfg = FAMILY_IDLE[name];
+  if (!cfg) return null;
+  if (reducedMotion) return cfg.base;
+  const period = cfg.periodMs > 0 ? cfg.periodMs : 7000;
+  const t = ((nowMs + cfg.phaseMs) % period + period) % period;
+  if (t >= FAMILY_IDLE_GESTURE_MS || !Array.isArray(cfg.gesture) || cfg.gesture.length === 0) {
+    return cfg.base;
+  }
+  const step = Math.floor((t / FAMILY_IDLE_GESTURE_MS) * cfg.gesture.length);
+  return cfg.gesture[Math.min(cfg.gesture.length - 1, step)];
+}
+
+/**
+ * Pure affine transform mapping a television frame's `source_inner` rect [ix,iy,w,h]
+ * onto the on-screen parallelogram given by `quad` {tl,tr,bl} (room space):
+ * a=(tr.x-tl.x)/w, b=(tr.y-tl.y)/w, c=(bl.x-tl.x)/h, d=(bl.y-tl.y)/h, e=tl.x, f=tl.y.
+ * The same quad is used for every frame so the picture never jitters.
+ */
+export function computeTvScreenTransform(quad, sourceInner) {
+  const tl = quad?.tl;
+  const tr = quad?.tr;
+  const bl = quad?.bl;
+  const [ix, iy, w, h] = sourceInner;
+  if (!tl || !tr || !bl || !(w > 0) || !(h > 0)) return null;
+  return {
+    a: (tr[0] - tl[0]) / w,
+    b: (tr[1] - tl[1]) / w,
+    c: (bl[0] - tl[0]) / h,
+    d: (bl[1] - tl[1]) / h,
+    e: tl[0],
+    f: tl[1],
+    source: [ix, iy, w, h],
+  };
+}
+
+// Pixel-art "Z" glyph drawn with fillRect only (no fonts): 5x5 grid.
+const ZZZ_PATTERN = ['11111', '00010', '00100', '01000', '11111'];
+
 // Default fallback atlas metadata if fetch('assets/sprites/atlas.json') has not resolved yet
+// (kept consistent with web/assets/sprites/atlas.json so the fallback matches the live art).
 export const DEFAULT_ATLAS = Object.freeze({
   room: {
     file: 'room.png',
@@ -302,13 +389,42 @@ export const DEFAULT_ATLAS = Object.freeze({
     height: 768,
     placements: {
       fireplace: { x: 556, y: 286, scale: 0.90 },
-      television: { x: 1054, y: 395, scale: 0.72, shear_y: 0.44 },
+      television: { x: 1054, y: 395, scale: 0.72, screen: true },
       pie: { x: 421, y: 369, scale: 0.88 },
       notebook: { x: 369, y: 291, scale: 0.72 },
       gus_table: { x: 790, y: 540, scale: 2.15 },
-      gus_couch: { x: 995, y: 605, scale: 1.85 },
+      gus_couch: {
+        x: 1098,
+        y: 532,
+        scale: 1.5,
+        sheet: 'gus_rear',
+        hotspot: [1040, 355, 125, 135],
+        head: [1098, 352],
+      },
       wall_clock: { x: 1118, y: 157, radius: 44 },
+      aunt_lisa: { x: 586, y: 414, scale: 1.15, flip: true },
+      grandma_june: { x: 512, y: 382, scale: 1.12, flip: true },
+      cousin_ray: { x: 940, y: 418, scale: 1.55, flip: true },
     },
+    // Room cut-out occluders drawn after the characters: the sofa backrest hides
+    // seated Gus's lower body, the table top hides the seated family's shoes.
+    foreground: {
+      sofa_back: { file: 'fg-sofa.png', x: 902, y: 392, w: 371, h: 281 },
+      table_top: { file: 'fg-table.png', x: 472, y: 366, w: 201, h: 105 },
+    },
+    tv_screen: {
+      clip: [
+        [1008, 300], [1010, 291], [1020, 289], [1040, 298], [1060, 306], [1076, 313],
+        [1086, 320], [1092, 328], [1095, 340], [1095, 376], [1092, 388], [1086, 393],
+        [1070, 391], [1050, 386], [1030, 380], [1015, 374], [1009, 367],
+      ],
+      quad: { tl: [1006, 288], tr: [1098, 322], bl: [1006, 372] },
+      source_inner: [16, 16, 128, 86],
+    },
+    fire_clip: [
+      [513, 283], [513, 222], [518, 209], [530, 201], [548, 197], [570, 198],
+      [588, 202], [599, 210], [601, 283],
+    ],
   },
   sheets: {
     gus_standing: { file: 'gus-standing.png', cols: 4, rows: 6, frame_size: [106, 104], anchor: [53, 102] },
@@ -317,6 +433,9 @@ export const DEFAULT_ATLAS = Object.freeze({
     television: { file: 'television.png', cols: 4, rows: 1, frame_size: [160, 130], anchor: [80, 128] },
     pie: { file: 'pie.png', cols: 4, rows: 2, frame_size: [112, 90], anchor: [56, 87] },
     notebook: { file: 'notebook.png', cols: 3, rows: 2, frame_size: [128, 116], anchor: [64, 113] },
+    gus_rear: { file: 'gus-rear.png', cols: 4, rows: 3, frame_size: [120, 140], anchor: [60, 137] },
+    family_seated: { file: 'family-seated.png', cols: 6, rows: 3, frame_size: [120, 150], anchor: [60, 147] },
+    family_standing: { file: 'family-standing.png', cols: 4, rows: 3, frame_size: [110, 140], anchor: [55, 137] },
   },
 });
 
@@ -337,24 +456,33 @@ export function getRoomHotspotRects(state = {}, atlas = DEFAULT_ATLAS) {
   const gusPlacement = gusAnim.placement === 'gus_couch' ? 'gus_couch' : 'gus_table';
   const gp = p(gusPlacement);
 
-  const gusRect =
-    gusPlacement === 'gus_couch'
-      ? {
-          x: Math.round(gp.x - 90),
-          y: Math.round(gp.y - 223),
-          w: 180,
-          h: 226,
-          placement: 'gus_couch',
-          isSeated: true,
-        }
-      : {
-          x: Math.round(gp.x - 88),
-          y: Math.round(gp.y - 204),
-          w: 176,
-          h: 210,
-          placement: 'gus_table',
-          isSeated: false,
-        };
+  let gusRect;
+  if (gusPlacement === 'gus_couch') {
+    // Prefer the atlas-provided absolute hotspot [x,y,w,h] when present; the
+    // old arithmetic is only a fallback for stale-atlas snapshots.
+    if (Array.isArray(gp.hotspot) && gp.hotspot.length === 4) {
+      const [hx, hy, hw, hh] = gp.hotspot.map(Math.round);
+      gusRect = { x: hx, y: hy, w: hw, h: hh, placement: 'gus_couch', isSeated: true };
+    } else {
+      gusRect = {
+        x: Math.round(gp.x - 90),
+        y: Math.round(gp.y - 223),
+        w: 180,
+        h: 226,
+        placement: 'gus_couch',
+        isSeated: true,
+      };
+    }
+  } else {
+    gusRect = {
+      x: Math.round(gp.x - 88),
+      y: Math.round(gp.y - 204),
+      w: 176,
+      h: 210,
+      placement: 'gus_table',
+      isSeated: false,
+    };
+  }
 
   const nb = p('notebook');
   const pie = p('pie');
@@ -416,6 +544,15 @@ export function getGusHeadAnchor(state = {}, atlas = DEFAULT_ATLAS) {
     DEFAULT_ATLAS.room.placements[placement];
 
   if (placement === 'gus_couch') {
+    // Prefer the atlas-provided head anchor [x,y] when present.
+    if (Array.isArray(p.head) && p.head.length === 2) {
+      return {
+        x: Math.round(p.head[0]),
+        y: Math.round(p.head[1]),
+        placement,
+        isSeated: true,
+      };
+    }
     return {
       x: Math.round(p.x),
       y: Math.round(p.y - 232),
@@ -500,14 +637,20 @@ export function createRoomRenderer({
     images[key] = img;
   }
 
-  // Eagerly load room + all 6 sprite sheets
+  // Eagerly load room + all sprite sheets (incl. rear Gus, family sheets, foreground cut-outs)
   loadImage('room', 'room.png');
   loadImage('gus_standing', 'gus-standing.png');
   loadImage('gus_seated', 'gus-seated.png');
+  loadImage('gus_rear', 'gus-rear.png');
+  loadImage('family_seated', 'family-seated.png');
+  loadImage('family_standing', 'family-standing.png');
   loadImage('fireplace', 'fireplace.png');
   loadImage('television', 'television.png');
   loadImage('pie', 'pie.png');
   loadImage('notebook', 'notebook.png');
+  for (const [key, fg] of Object.entries(DEFAULT_ATLAS.room.foreground || {})) {
+    loadImage(`fg:${key}`, fg.file);
+  }
 
   // Also fetch atlas.json in background to sync exact anchors
   if (typeof fetch === 'function') {
@@ -626,11 +769,18 @@ export function createRoomRenderer({
 
     if (p.shear_y) {
       // Isometric vertical shear for the CRT TV screen so it fits the angled cabinet bezel
+      // (legacy fallback only: replaced by atlas.room.tv_screen quad mapping when present)
       targetCtx.translate(Math.round(p.x), Math.round(p.y));
       targetCtx.transform(1, p.shear_y, 0, 1, 0, 0);
       const dx = Math.round(-ax * scale);
       const dy = Math.round(-ay * scale - (dw * p.shear_y) * 0.45);
       targetCtx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+    } else if (p.flip) {
+      // Mirror horizontally around the anchor x: translate to p.x, flip, draw at -ax*scale.
+      const dy = Math.round(p.y - ay * scale);
+      targetCtx.translate(Math.round(p.x), 0);
+      targetCtx.scale(-1, 1);
+      targetCtx.drawImage(img, sx, sy, sw, sh, Math.round(-ax * scale), dy, dw, dh);
     } else {
       const dx = Math.round(p.x - ax * scale);
       const dy = Math.round(p.y - ay * scale);
@@ -638,6 +788,131 @@ export function createRoomRenderer({
     }
 
     targetCtx.restore();
+  }
+
+  function placementY(key) {
+    const p = atlas.room?.placements?.[key] || DEFAULT_ATLAS.room.placements?.[key];
+    return p ? Number(p.y) || 0 : 0;
+  }
+
+  function tracePolygon(targetCtx, polygon) {
+    targetCtx.beginPath();
+    for (let i = 0; i < polygon.length; i += 1) {
+      const [px, py] = polygon[i];
+      if (i === 0) targetCtx.moveTo(px, py);
+      else targetCtx.lineTo(px, py);
+    }
+    targetCtx.closePath();
+  }
+
+  // Fireplace sprite clipped to atlas.room.fire_clip so its rectangular rim never shows.
+  function drawFireplace(targetCtx, frameIndex) {
+    const fireClip = atlas.room?.fire_clip;
+    if (!Array.isArray(fireClip) || fireClip.length < 3) {
+      drawSprite(targetCtx, 'fireplace', frameIndex, 'fireplace');
+      return;
+    }
+    targetCtx.save();
+    tracePolygon(targetCtx, fireClip);
+    targetCtx.clip();
+    drawSprite(targetCtx, 'fireplace', frameIndex, 'fireplace');
+    targetCtx.restore();
+  }
+
+  // Television picture mapped onto the atlas quad (dark fill hides the static in room.png).
+  function drawTvScreen(targetCtx, frameIndex) {
+    const tv = atlas.room?.tv_screen;
+    if (
+      !tv ||
+      !Array.isArray(tv.clip) ||
+      tv.clip.length < 3 ||
+      !tv.quad ||
+      !Array.isArray(tv.source_inner)
+    ) {
+      // Legacy fallback (pre tv_screen atlases): old placement draw incl. shear hack.
+      drawSprite(targetCtx, 'television', frameIndex, 'television');
+      return;
+    }
+    const m = computeTvScreenTransform(tv.quad, tv.source_inner);
+    if (!m) {
+      drawSprite(targetCtx, 'television', frameIndex, 'television');
+      return;
+    }
+    const img = images.television;
+    if (!img || !img.complete || img.naturalWidth === 0) return;
+    const fmeta = getFrameMeta('television', frameIndex);
+    if (!fmeta) return;
+    const [sx, sy] = fmeta.rect;
+    const [ix, iy, w, h] = m.source;
+
+    targetCtx.save();
+    tracePolygon(targetCtx, tv.clip);
+    targetCtx.clip();
+    // Opaque dark green-black so the static painted into room.png cannot bleed through.
+    targetCtx.fillStyle = '#141a14';
+    targetCtx.fill();
+    // Compose with the (identity) room-space transform; same quad every frame -> no jitter.
+    targetCtx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+    targetCtx.imageSmoothingEnabled = false;
+    targetCtx.drawImage(img, sx + ix, sy + iy, w, h, 0, 0, w, h);
+    targetCtx.restore();
+  }
+
+  // Room cut-out occluders (sofa backrest, table top) drawn on top of the characters.
+  function drawForeground(targetCtx) {
+    const fg = atlas.room?.foreground;
+    if (!fg || typeof fg !== 'object') return;
+    for (const [key, f] of Object.entries(fg)) {
+      if (!f || typeof f !== 'object') continue;
+      const img = images[`fg:${key}`];
+      if (!img || !img.complete || img.naturalWidth === 0) continue;
+      targetCtx.drawImage(img, Math.round(f.x), Math.round(f.y));
+    }
+  }
+
+  function drawFamilyMember(targetCtx, name, nowMs, frozen) {
+    const cfg = FAMILY_IDLE[name];
+    if (!cfg) return;
+    const frame = familyIdleFrame(name, nowMs, { reducedMotion: frozen });
+    drawSprite(targetCtx, cfg.sheet, frame, cfg.placement);
+  }
+
+  function drawPixelZ(targetCtx, x, y, cell, alpha) {
+    if (!(alpha > 0)) return;
+    targetCtx.save();
+    targetCtx.fillStyle = `rgba(224, 236, 255, ${alpha.toFixed(3)})`;
+    for (let ry = 0; ry < ZZZ_PATTERN.length; ry += 1) {
+      const row = ZZZ_PATTERN[ry];
+      for (let rx = 0; rx < row.length; rx += 1) {
+        if (row[rx] === '1') {
+          targetCtx.fillRect(x + rx * cell, y + ry * cell, cell, cell);
+        }
+      }
+    }
+    targetCtx.restore();
+  }
+
+  // Drifting pixel-art "Z" glyphs above sleeping Gus's head (fillRect only, no fonts).
+  function drawZzz(targetCtx, headAnchor, nowMs) {
+    if (!headAnchor) return;
+    const hx = Math.round(headAnchor.x);
+    const hy = Math.round(headAnchor.y);
+    if (prefersReducedMotion()) {
+      // Static "z z" glyphs, no drift, no bob.
+      drawPixelZ(targetCtx, hx + 16, hy - 38, 3, 0.75);
+      drawPixelZ(targetCtx, hx + 32, hy - 56, 3, 0.55);
+      return;
+    }
+    const DRIFT_SEC = 4.5;
+    for (let i = 0; i < 3; i += 1) {
+      const t = ((nowMs / 1000 + i * 1.5) % DRIFT_SEC + DRIFT_SEC) % DRIFT_SEC;
+      const progress = t / DRIFT_SEC;
+      const alpha = Math.max(0, 0.9 * (1 - progress));
+      const cell = i === 0 ? 4 : 3;
+      const zx = hx + 14 + i * 13;
+      const zy = hy - 26 - Math.round(progress * 52) - i * 6;
+      drawPixelZ(targetCtx, zx, zy, cell, alpha);
+    }
   }
 
   function drawWallClockHands(targetCtx, nowMs, isRewinding) {
@@ -806,19 +1081,21 @@ export function createRoomRenderer({
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
 
-    // 2. Continuous fireplace animation (4 frames @ 6.5 fps; plays backward during rewind)
+    // 2. Continuous fireplace animation (4 frames @ 6.5 fps; plays backward during rewind),
+    //    clipped to atlas.room.fire_clip so the sprite's rectangular rim never shows.
     const fireFrame = computeAnimationFrame([0, 1, 2, 3], 6.5, nowMs, {
       loop: true,
       rewindActive: isRewinding,
     });
-    drawSprite(ctx, 'fireplace', fireFrame, 'fireplace');
+    drawFireplace(ctx, fireFrame);
 
-    // 3. Continuous football TV animation (4 frames @ 3.0 fps; plays backward during rewind)
+    // 3. Continuous football TV animation (4 frames @ 3 fps; plays backward during rewind),
+    //    mapped onto the atlas tv_screen quad; same quad every frame -> no jitter.
     const tvFrame = computeAnimationFrame([0, 1, 2, 3], 3.0, nowMs, {
       loop: true,
       rewindActive: isRewinding,
     });
-    drawSprite(ctx, 'television', tvFrame, 'television');
+    drawTvScreen(ctx, tvFrame);
 
     // 4. Pumpkin pie consumption stage (0..7 mapped from vitals.stomach)
     // During VHS rewind, tween the pie backward toward whole pie (stage 0) as food reappears!
@@ -848,7 +1125,10 @@ export function createRoomRenderer({
     // 6. Wall clock hands (advance with uptime, spin backward during VHS rewind)
     drawWallClockHands(ctx, nowMs, isRewinding);
 
-    // 7. Uncle Gus character sprite (standing at table or seated on couch)
+    // 7. Characters — the ambient family + Uncle Gus, sorted by placement y so whoever
+    //    stands further forward (larger y) is drawn on top. Gus on the couch (DROWSY)
+    //    gets a slow 1-room-pixel breathing bob; during VHS rewind the family freezes
+    //    on its base frames.
     const activeAnim = isRewinding
       ? selectGusAnimation({ mood: 'SHOOK', activity: 'at_table' })
       : gusAnim;
@@ -856,12 +1136,46 @@ export function createRoomRenderer({
       loop: true,
       rewindActive: isRewinding,
     });
-    drawSprite(ctx, activeAnim.sheet, gusFrame, activeAnim.placement);
 
-    // 8. Atmospheric lighting & mood tint
+    const characters = Object.keys(FAMILY_IDLE).map((name) => ({
+      y: placementY(FAMILY_IDLE[name].placement),
+      draw: () => drawFamilyMember(ctx, name, nowMs, prefersReducedMotion() || isRewinding),
+    }));
+    characters.push({
+      y: placementY(activeAnim.placement),
+      draw: () => {
+        let gusOverride = null;
+        if (activeAnim.key === 'DROWSY') {
+          const bob =
+            prefersReducedMotion() || isRewinding
+              ? 0
+              : Math.round(Math.sin((nowMs * (Math.PI * 2)) / 3000));
+          if (bob !== 0) {
+            const gp =
+              atlas.room?.placements?.[activeAnim.placement] ||
+              DEFAULT_ATLAS.room.placements[activeAnim.placement];
+            if (gp) gusOverride = { ...gp, y: gp.y + bob };
+          }
+        }
+        drawSprite(ctx, activeAnim.sheet, gusFrame, activeAnim.placement, gusOverride);
+      },
+    });
+    characters.sort((a, b) => a.y - b.y);
+    for (const c of characters) c.draw();
+
+    // 8. Foreground cut-outs (sofa backrest, table top) drawn AFTER the characters so the
+    //    backrest covers seated Gus's lower body and the table top hides the family's shoes.
+    drawForeground(ctx);
+
+    // 9. Pixel "Z" glyphs drifting up from above sleeping Gus's head (DROWSY on the couch).
+    if (activeAnim.key === 'DROWSY' && activeAnim.placement === 'gus_couch') {
+      drawZzz(ctx, getGusHeadAnchor(currentState || {}, atlas), nowMs);
+    }
+
+    // 10. Atmospheric lighting & mood tint
     drawMoodAtmosphere(ctx, activeAnim.mood, nowMs, isRewinding, isNotebookGlowing);
 
-    // 9. VHS Rewind scanlines & tracking glitch on canvas
+    // 11. VHS Rewind scanlines & tracking glitch on canvas
     if (isRewinding) {
       drawVhsCanvasEffects(ctx, nowMs);
     }

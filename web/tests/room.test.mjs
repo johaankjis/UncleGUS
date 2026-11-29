@@ -23,6 +23,10 @@ import {
   computeAnimationFrame,
   getRoomHotspotRects,
   getGusHeadAnchor,
+  DEFAULT_ATLAS,
+  FAMILY_IDLE,
+  familyIdleFrame,
+  computeTvScreenTransform,
 } from '../room.js';
 import { MOODS } from '../state_view.js';
 import { createMockAdapter } from '../mock.js';
@@ -35,7 +39,7 @@ describe('room: selectGusAnimation (mood & activity -> animation)', () => {
     for (const mood of MOODS) {
       const anim = selectGusAnimation({ mood });
       assert.equal(anim.mood, mood);
-      assert.ok(Array.isArray(anim.frames) && anim.frames.length >= 4, `Expected >=4 frames for ${mood}`);
+      assert.ok(Array.isArray(anim.frames) && anim.frames.length >= 1, `Expected >=1 frames for ${mood}`);
       assert.ok(anim.fps > 0);
       seenKeys.add(anim.key);
       seenFrameSignatures.add(`${anim.sheet}:${anim.frames.join(',')}`);
@@ -45,25 +49,30 @@ describe('room: selectGusAnimation (mood & activity -> animation)', () => {
     assert.equal(seenFrameSignatures.size, 6, 'All 6 moods must use distinct sprite frame sequences');
   });
 
-  it('uses seated animations on the couch for DROWSY and GROGGY (or on_couch / waking)', () => {
+  it('uses only rear-facing gus_rear frames on the couch for DROWSY and GROGGY (or on_couch / waking)', () => {
     const drowsy = selectGusAnimation({ mood: 'DROWSY', activity: 'on_couch' });
-    assert.equal(drowsy.sheet, 'gus_seated');
+    assert.equal(drowsy.sheet, 'gus_rear');
     assert.equal(drowsy.placement, 'gus_couch');
     assert.equal(drowsy.isSeated, true);
+    // Asleep on the sofa: exactly the single back-view frame.
+    assert.deepEqual(drowsy.frames, [0]);
 
     const groggy = selectGusAnimation({ mood: 'GROGGY', activity: 'waking' });
-    assert.equal(groggy.sheet, 'gus_seated');
+    assert.equal(groggy.sheet, 'gus_rear');
     assert.equal(groggy.placement, 'gus_couch');
     assert.equal(groggy.isSeated, true);
+    // "Watching TV" from behind: mostly frame 0, a head turn (3), arms up cheering (11).
+    assert.deepEqual(groggy.frames, [0, 0, 0, 0, 3, 0, 0, 0, 11, 11]);
+    assert.ok(groggy.fps > 0);
     assert.notDeepEqual(drowsy.frames, groggy.frames);
 
     // Also respects activity override even if mood is still transitioning
     const byActivityCouch = selectGusAnimation({ mood: 'CONTENT', activity: 'on_couch' });
-    assert.equal(byActivityCouch.sheet, 'gus_seated');
+    assert.equal(byActivityCouch.sheet, 'gus_rear');
     assert.equal(byActivityCouch.isSeated, true);
 
     const byActivityWaking = selectGusAnimation({ mood: 'CONTENT', activity: 'waking' });
-    assert.equal(byActivityWaking.sheet, 'gus_seated');
+    assert.equal(byActivityWaking.sheet, 'gus_rear');
     assert.equal(byActivityWaking.isSeated, true);
   });
 
@@ -278,6 +287,11 @@ describe('room: computeAnimationFrame & mock M4 demo controls', () => {
       'room.png',
       'gus-standing.png',
       'gus-seated.png',
+      'gus-rear.png',
+      'family-seated.png',
+      'family-standing.png',
+      'fg-sofa.png',
+      'fg-table.png',
       'fireplace.png',
       'television.png',
       'pie.png',
@@ -428,3 +442,243 @@ describe('room: getRoomHotspotRects & getGusHeadAnchor', () => {
   });
 });
 
+
+describe('room: sofa Gus uses only rear-facing gus_rear frames', () => {
+  // gus_rear rear-facing frames: 0 (back view), 3 (back view, head turn), 11 (back view, arms up).
+  const REAR_FRAMES = new Set([0, 3, 11]);
+
+  it('DROWSY and GROGGY reference only gus_rear frames {0,3,11} and never gus_seated', () => {
+    const states = [
+      { mood: 'DROWSY' },
+      { mood: 'DROWSY', activity: 'on_couch' },
+      { mood: 'GROGGY' },
+      { mood: 'GROGGY', activity: 'waking' },
+      { mood: 'CONTENT', activity: 'on_couch' },
+      { mood: 'CONTENT', activity: 'waking' },
+    ];
+    for (const state of states) {
+      const anim = selectGusAnimation(state);
+      assert.equal(anim.placement, 'gus_couch', JSON.stringify(state));
+      assert.equal(anim.sheet, 'gus_rear', `couch animation must not use ${anim.sheet}`);
+      assert.ok(anim.frames.length >= 1);
+      for (const f of anim.frames) {
+        assert.ok(REAR_FRAMES.has(f), `couch frame ${f} must be rear-facing (in {0,3,11})`);
+      }
+    }
+  });
+
+  it('no couch animation for any mood/activity ever mixes front-facing frames', () => {
+    // Exhaustive: every mood with every known activity must keep couch animations rear-facing.
+    const activities = ['', 'at_table', 'on_couch', 'waking', 'writing'];
+    for (const mood of MOODS) {
+      for (const activity of activities) {
+        const anim = selectGusAnimation({ mood, activity });
+        if (anim.placement !== 'gus_couch') continue;
+        assert.equal(anim.sheet, 'gus_rear');
+        for (const f of anim.frames) {
+          assert.ok(REAR_FRAMES.has(f), `${mood}/${activity}: frame ${f} is front-facing`);
+        }
+      }
+    }
+  });
+});
+
+describe('room: couch hotspot & speech anchor follow atlas values', () => {
+  const atlasJson = JSON.parse(readFileSync(new URL('../assets/sprites/atlas.json', import.meta.url), 'utf8'));
+  const couchPlacement = atlasJson.room.placements.gus_couch;
+  // Sofa area in room space (art-defined): Gus's couch occupies roughly x 1000-1200, y 330-500.
+  const SOFA = { x0: 1000, x1: 1200, y0: 330, y1: 500 };
+
+  it('hotspot equals the atlas [x,y,w,h] and lies within the sofa area', () => {
+    const rects = getRoomHotspotRects({ mood: 'DROWSY' }, atlasJson);
+    const [hx, hy, hw, hh] = couchPlacement.hotspot;
+    assert.deepEqual([rects.gus.x, rects.gus.y, rects.gus.w, rects.gus.h], [hx, hy, hw, hh]);
+    assert.equal(rects.gus.placement, 'gus_couch');
+    assert.equal(rects.gus.isSeated, true);
+    assert.ok(rects.gus.x >= SOFA.x0 && rects.gus.x <= SOFA.x1, `hotspot x ${rects.gus.x} in sofa area`);
+    assert.ok(rects.gus.y >= SOFA.y0 && rects.gus.y <= SOFA.y1, `hotspot y ${rects.gus.y} in sofa area`);
+    assert.ok(rects.gus.x + rects.gus.w <= SOFA.x1 + 60);
+    assert.ok(rects.gus.y + rects.gus.h <= SOFA.y1 + 30);
+    // Same values also come out of the DEFAULT_ATLAS fallback.
+    const fallbackRects = getRoomHotspotRects({ mood: 'DROWSY' }, DEFAULT_ATLAS);
+    assert.deepEqual(fallbackRects.gus, rects.gus, 'DEFAULT_ATLAS fallback matches atlas.json');
+  });
+
+  it('head anchor equals the atlas [x,y] and lies within the sofa area', () => {
+    const head = getGusHeadAnchor({ mood: 'DROWSY' }, atlasJson);
+    assert.deepEqual([head.x, head.y], couchPlacement.head);
+    assert.equal(head.placement, 'gus_couch');
+    assert.ok(head.x >= SOFA.x0 && head.x <= SOFA.x1, `head x ${head.x} in sofa area`);
+    assert.ok(head.y >= SOFA.y0 && head.y <= SOFA.y1, `head y ${head.y} in sofa area`);
+    // GROGGY shares the couch placement/head.
+    const groggyHead = getGusHeadAnchor({ mood: 'GROGGY' }, atlasJson);
+    assert.deepEqual([groggyHead.x, groggyHead.y], couchPlacement.head);
+    // Fallback matches too.
+    assert.deepEqual(getGusHeadAnchor({ mood: 'DROWSY' }, DEFAULT_ATLAS), head);
+  });
+});
+
+describe('room: familyIdleFrame (ambient family idle animation)', () => {
+  const NAMES = Object.keys(FAMILY_IDLE);
+
+  it('is configured for exactly the three family members with distinct periods and phases', () => {
+    assert.deepEqual([...NAMES].sort(), ['aunt_lisa', 'cousin_ray', 'grandma_june']);
+    const periods = new Set(NAMES.map((n) => FAMILY_IDLE[n].periodMs));
+    const phases = new Set(NAMES.map((n) => FAMILY_IDLE[n].phaseMs));
+    assert.equal(periods.size, 3, 'each character uses its own period');
+    assert.equal(phases.size, 3, 'each character uses its own phase offset');
+  });
+
+  it('always stays within each character\'s frame range and is deterministic', () => {
+    for (const name of NAMES) {
+      const cfg = FAMILY_IDLE[name];
+      const inRange = new Set(cfg.frames);
+      for (let nowMs = 0; nowMs <= 3 * cfg.periodMs; nowMs += 137) {
+        const f = familyIdleFrame(name, nowMs);
+        assert.ok(inRange.has(f), `${name}: frame ${f} outside ${cfg.frames.join(',')}`);
+        // deterministic: same input, same output
+        assert.equal(familyIdleFrame(name, nowMs), f);
+      }
+    }
+  });
+
+  it('holds the base frame most of the time and gestures briefly', () => {
+    for (const name of NAMES) {
+      const cfg = FAMILY_IDLE[name];
+      let base = 0;
+      let gesture = 0;
+      const STEP = 50;
+      for (let nowMs = 0; nowMs < 10 * cfg.periodMs; nowMs += STEP) {
+        if (familyIdleFrame(name, nowMs) === cfg.base) base += 1;
+        else gesture += 1;
+      }
+      assert.ok(base > 0, `${name} holds its base frame sometimes`);
+      assert.ok(gesture > 0, `${name} plays a gesture sometimes`);
+      assert.ok(base > gesture * 2, `${name} holds base most of the time (base=${base}, gesture=${gesture})`);
+    }
+  });
+
+  it('freezes everyone on base frames under reduced motion', () => {
+    for (const name of NAMES) {
+      const cfg = FAMILY_IDLE[name];
+      for (let nowMs = 0; nowMs < 3 * cfg.periodMs; nowMs += 311) {
+        assert.equal(familyIdleFrame(name, nowMs, { reducedMotion: true }), cfg.base);
+      }
+    }
+  });
+
+  it('never has the three characters animating in lock-step', () => {
+    const STEP = 25;
+    const WINDOW = 7 * 6 * 5 * 1000; // covers all periods (7, 9, 11 s)
+    const gestureTimes = new Map(NAMES.map((n) => [n, new Set()]));
+    for (let nowMs = 0; nowMs <= WINDOW; nowMs += STEP) {
+      for (const name of NAMES) {
+        if (familyIdleFrame(name, nowMs) !== FAMILY_IDLE[name].base) {
+          gestureTimes.get(name).add(nowMs);
+        }
+      }
+    }
+    for (const name of NAMES) {
+      assert.ok(gestureTimes.get(name).size > 0, `${name} gestures within the window`);
+    }
+    // Pairwise: the gesture windows are not identical.
+    for (const a of NAMES) {
+      for (const b of NAMES) {
+        if (a === b) continue;
+        const setA = gestureTimes.get(a);
+        const setB = gestureTimes.get(b);
+        const same = [...setA].every((t) => setB.has(t)) && setA.size === setB.size;
+        assert.equal(same, false, `${a} and ${b} gesture windows differ`);
+      }
+    }
+    // All three gesturing at the exact same sample must be rare (never in lock-step).
+    let allThree = 0;
+    for (let nowMs = 0; nowMs <= WINDOW; nowMs += STEP) {
+      const all = NAMES.every((n) => gestureTimes.get(n).has(nowMs));
+      if (all) allThree += 1;
+    }
+    assert.equal(allThree, 0, 'no moment where all three characters gesture together');
+  });
+});
+
+describe('room: DEFAULT_ATLAS matches atlas.json (new sheets & placements)', () => {
+  const atlasJson = JSON.parse(readFileSync(new URL('../assets/sprites/atlas.json', import.meta.url), 'utf8'));
+
+  it('includes the new sheets with cols/rows/frame_size/anchor mirroring atlas.json', () => {
+    for (const key of ['gus_rear', 'family_seated', 'family_standing']) {
+      const fb = DEFAULT_ATLAS.sheets[key];
+      const live = atlasJson.sheets[key];
+      assert.ok(fb, `DEFAULT_ATLAS.sheets.${key} exists`);
+      assert.equal(fb.file, live.file);
+      assert.equal(fb.cols, live.cols);
+      assert.equal(fb.rows, live.rows);
+      assert.deepEqual(fb.frame_size, live.frame_size);
+      // Frame anchors in atlas.json frames all match the sheet anchor (bottom-centre),
+      // and the DEFAULT_ATLAS fallback anchor matches them too.
+      const [fw, fh] = live.frame_size;
+      const sheetAnchor = [Math.floor(fw / 2), fh - 3];
+      assert.deepEqual(fb.anchor, sheetAnchor, `DEFAULT_ATLAS.${key}.anchor matches live frames`);
+      for (const fr of live.frames) {
+        assert.deepEqual(fr.anchor, sheetAnchor);
+      }
+    }
+  });
+
+  it('includes the new placements (gus_couch hotspot/head + family) mirroring atlas.json', () => {
+    const fbP = DEFAULT_ATLAS.room.placements;
+    const liveP = atlasJson.room.placements;
+    for (const key of ['gus_couch', 'aunt_lisa', 'grandma_june', 'cousin_ray', 'television']) {
+      assert.ok(fbP[key], `DEFAULT_ATLAS.placements.${key} exists`);
+      assert.equal(fbP[key].x, liveP[key].x, `${key}.x`);
+      assert.equal(fbP[key].y, liveP[key].y, `${key}.y`);
+      assert.equal(fbP[key].scale, liveP[key].scale, `${key}.scale`);
+      if (liveP[key].flip) assert.equal(fbP[key].flip, true, `${key}.flip`);
+    }
+    assert.deepEqual(fbP.gus_couch.hotspot, liveP.gus_couch.hotspot);
+    assert.deepEqual(fbP.gus_couch.head, liveP.gus_couch.head);
+    assert.equal(fbP.gus_couch.sheet, liveP.gus_couch.sheet);
+    assert.equal(fbP.television.screen, true, 'television placement flagged as screen');
+    assert.equal(fbP.television.shear_y, undefined, 'shear hack retired from fallback');
+    assert.equal(liveP.television.shear_y, undefined, 'shear hack retired from atlas');
+  });
+
+  it('includes foreground cut-outs, tv_screen and fire_clip mirroring atlas.json', () => {
+    assert.deepEqual(DEFAULT_ATLAS.room.foreground, atlasJson.room.foreground);
+    assert.deepEqual(DEFAULT_ATLAS.room.tv_screen.clip, atlasJson.room.tv_screen.clip);
+    assert.deepEqual(DEFAULT_ATLAS.room.tv_screen.quad, atlasJson.room.tv_screen.quad);
+    assert.deepEqual(DEFAULT_ATLAS.room.tv_screen.source_inner, atlasJson.room.tv_screen.source_inner);
+    assert.deepEqual(DEFAULT_ATLAS.room.fire_clip, atlasJson.room.fire_clip);
+  });
+});
+
+describe('room: computeTvScreenTransform (source_inner -> parallelogram mapping)', () => {
+  const atlasJson = JSON.parse(readFileSync(new URL('../assets/sprites/atlas.json', import.meta.url), 'utf8'));
+
+  it('maps source_inner corners exactly onto tl, tr and bl', () => {
+    const { quad, source_inner } = atlasJson.room.tv_screen;
+    const m = computeTvScreenTransform(quad, source_inner);
+    assert.ok(m);
+    const [ix, iy, w, h] = source_inner;
+    assert.deepEqual(m.source, [ix, iy, w, h]);
+    const map = (x, y) => [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
+    // top-left source corner -> quad tl
+    assert.deepEqual(map(0, 0), quad.tl);
+    // top-right source corner -> quad tr
+    assert.deepEqual(map(w, 0), quad.tr);
+    // bottom-left source corner -> quad bl
+    assert.deepEqual(map(0, h), quad.bl);
+    // Sanity on the coefficients per the spec formula.
+    assert.equal(m.a, (quad.tr[0] - quad.tl[0]) / w);
+    assert.equal(m.b, (quad.tr[1] - quad.tl[1]) / w);
+    assert.equal(m.c, (quad.bl[0] - quad.tl[0]) / h);
+    assert.equal(m.d, (quad.bl[1] - quad.tl[1]) / h);
+    assert.equal(m.e, quad.tl[0]);
+    assert.equal(m.f, quad.tl[1]);
+  });
+
+  it('returns null for malformed quads or source rects', () => {
+    assert.equal(computeTvScreenTransform(null, [0, 0, 10, 10]), null);
+    assert.equal(computeTvScreenTransform({ tl: [0, 0], tr: [10, 0] }, [0, 0, 10, 10]), null);
+    assert.equal(computeTvScreenTransform({ tl: [0, 0], tr: [10, 0], bl: [0, 10] }, [0, 0, 0, 10]), null);
+  });
+});
