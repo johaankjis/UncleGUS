@@ -18,6 +18,12 @@ Placeholders:
 
 Never `tee` terminal output into the repository; see `docs/REPRODUCE.md` §4.
 
+**The Fly org name must never appear on camera.** Two `sprite` commands print it: `sprite restore` (its first line is `<org>: Restoring checkpoint …`) and `sprite proxy` (`Proxying through <org> sprite …`). This runbook therefore:
+* pipes `sprite restore` through a filter that replaces the org with `<org>`;
+* keeps the proxy terminal (**T2**) **off camera**, and filters it as well.
+
+Do not run either command unfiltered while recording. If the name ever shows, cut or blur that segment before publishing.
+
 ## 0. Before recording (off camera)
 
 1. **Check the service.** It must run the **demo soul**, deployed per `docs/REPRODUCE.md` §4 (approval gate A1):
@@ -36,10 +42,10 @@ Never `tee` terminal output into the repository; see `docs/REPRODUCE.md` §4.
    | 3 | Ignatius Thorne | `ignatius@example.com` | dinner rolls | Ignatius is gluten-free, so his rolls need their own basket. |
 
    Guests from earlier takes stay in the plan; the send step simply reports them as `already_done`.
-3. **Window layout.** Put three terminals on the left (**T1** commands, **T2** proxy, **T3** spare) and the browser on the right, full height. Start the screen recorder.
+3. **Window layout.** Put **T1** (commands) on camera on the left and the browser on the right, full height. Keep **T2** (proxy) and **T3** (spare) **off camera**: on another desktop, or outside the recorded area. Then start the screen recorder.
 4. **Private proxy (T2).** It must stay private: no public URL ever appears in the video.
    ```bash
-   sprite proxy -s <sprite-name> 8080:8080
+   sprite proxy -s <sprite-name> 8080:8080 2>&1 | sed -u -E 's/through [^ ]+ sprite/through <org> sprite/'
    ```
    Open `http://localhost:8080`. Do one hard reload (Cmd+Shift+R / Ctrl+Shift+R) so the current build loads.
 
@@ -52,8 +58,8 @@ Never `tee` terminal output into the repository; see `docs/REPRODUCE.md` §4.
 | 3 | 0:35 | T1: `sprite checkpoint create -s <sprite-name> --comment "recording take 1"` | "A real Fly checkpoint of the whole disk." Point at the `Checkpoint vN created` line and note **vN**. |
 | 4 | 0:50 | — | Chat, exactly: **`Remember this: Bartholomew is lactose intolerant, so the mashed potatoes need oat milk.`** |
 | 5 | 1:00 | — | Chat, exactly: **`Please send the invitations now.`** Planning book: Bartholomew's chip now reads *sent \<time\>*, and earlier guests keep their original *sent* time. "Each invite is claimed once in a ledger that lives in Upstash, not on this disk." |
-| 6 | 1:15 | T1: `sprite restore -s <sprite-name> vN` | "Now roll the machine back to before that conversation." Wait for `Restored to checkpoint vN`. |
-| 7 | 1:25 | T1: `until sprite exec -s <sprite-name> --no-stdin -- curl -sf localhost:8080/api/health >/dev/null; do sleep 3; done; echo back` <br> T2: **Ctrl+C the old proxy, then run it again:** `sprite proxy -s <sprite-name> 8080:8080` | The restore restarts the VM and leaves the old proxy connected to nothing, so it must be restarted. As soon as T1 prints `back` and the new proxy is up, **reload the browser** (Cmd/Ctrl+R). |
+| 6 | 1:15 | T1 (filtered, so the org never shows): `sprite restore -s <sprite-name> vN 2>&1 \| sed -u -E 's/^[^ :]+: /<org>: /'` | "Now roll the machine back to before that conversation." Wait for `Restored to checkpoint vN`. |
+| 7 | 1:25 | T1: `until sprite exec -s <sprite-name> --no-stdin -- curl -sf localhost:8080/api/health >/dev/null; do sleep 3; done; echo back` <br> T2 (off camera): **Ctrl+C the old proxy, then run it again:** `sprite proxy -s <sprite-name> 8080:8080 2>&1 \| sed -u -E 's/through [^ ]+ sprite/through <org> sprite/'` | The restore restarts the VM and leaves the old proxy connected to nothing, so it must be restarted. As soon as T1 prints `back` and the new proxy is up, **reload the browser** (Cmd/Ctrl+R). |
 | 8 | 1:35 | — | **The rewind plays on load:** the VHS rewind and Gus SHOOK. It replays while the rollback report is still pending, which lasts until the next service restart. **Capture it now, before any restart.** Then open the memory book (click the notebook): the rollback card for this wake and the **Rollback History** entry list what the restore erased. |
 | 9 | 1:55 | — | Chat, exactly: **`Something got erased. What did I tell you about Bartholomew?`** He answers from external memory (the oat-milk fact). In the chat book, the erased exchange carries the **"recovered after rewind"** marker. |
 | 10 | 2:10 | — | Chat, exactly: **`Send the invitations again.`** He refuses to resend (`already_done`). The send result reads *already sent earlier — no second mail*, and Bartholomew's chip keeps the original *sent \<time\>*. "He remembers sending it, so he will not send it twice." |
@@ -96,7 +102,7 @@ After the restart, `/api/state` shows `boot COLD_WAKE` and `rollback.detected Fa
 
 ## 4. Troubleshooting
 
-* **The browser is frozen after the restore.** The old proxy is stale. Ctrl+C it in T2, start it again, and reload.
+* **The browser is frozen after the restore.** The old proxy is stale. Ctrl+C it in T2 (off camera), start it again with the filtered command from §0, and reload.
 * **There was no rewind on reload.** Check that `rollback.detected` is `True` (§2). If a restart already happened, the report is gone; take a new checkpoint with a new guest (next take).
 * **The first send says `already_done`.** That guest was used in an earlier take; switch to the next guest in the table.
 * **A reply has no tool call.** Repeat the exact prompt once. Gus uses tools only in LLM mode (`brain.mode == "llm"`).
