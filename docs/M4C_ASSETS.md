@@ -14,19 +14,22 @@ python3 scripts/art/extract_sleep_walk.py     # NEW: chairless family, sleep + w
 ## room.png (replaced) — floor plates removed
 
 `scripts/art/clean_room.py` reads the `room.png` produced by `extract_frames.py` and
-repaints these floor items (rect in room px, texture copied from a verified-clean strip
-at the given offset — real wood / rug texture, no blur; each region is asserted to
-contain no near-white pixels afterwards):
+repaints these floor items by directional inpainting along the floorboards. Each item's mask
+follows its own pixels (lum > 115, or a full rect/ellipse for the mug and the pie), dilated
+4 px plus its cast shadow. Each masked pixel mixes the nearest clean floor pixels (lum < 100)
+on both sides along the board direction, so board seams continue and no patch rectangle shows.
+Each region is asserted to contain no near-white pixels afterwards. (Manager rework: the
+first version copied offset rectangles, which left visible seams and rug texture on wood.)
 
-| item | rect [x0,y0,x1,y1] | texture source offset |
+| item | search rect [x0,y0,x1,y1] | board direction |
 |---|---|---|
-| plate near TV (left) | [862,377, 929,417] | (-72, 0) |
-| plate near TV (under Ray's spot) | [897,402, 979,446] | (0, +55) |
-| plate stack right of front table leg | [909,645, 987,696] | (0, +55) |
-| plate in front of table (upper) | [342,620, 410,658] | (0, +45) |
-| plate in front of table (bottom) | [521,709, 598,756] | (0, -52) |
-| mug left of fireplace | [148,488, 186,522] | (0, +35) |
-| small pie plate on the rug | ellipse c=(838,613) r=(14,13) | (0, +35) |
+| plate near TV (left) | [855,372, 935,420] | (1, -0.5) |
+| plate near TV (under Ray's spot) | [893,398, 985,450] | (1, -0.5) |
+| plate stack right of front table leg | [905,640, 992,700] | (1, 0.5) |
+| plate in front of table (upper) | [338,615, 415,662] | (1, 0.5) |
+| plate in front of table (bottom) | [516,704, 604,760] | (1, -0.5) |
+| mug left of fireplace | [148,488, 186,522] (full rect) | (1, -0.5) |
+| pie dish on the rug by the sofa | ellipse c=(847,604) r=(30,20) | (1, 0.5) |
 
 Kept intact: all dining-table plates/food, the pumpkins/gourds, wall art, TV stand,
 rug pattern and floorboard highlights. `fg-sofa.png` / `fg-table.png` are re-cut from the
@@ -39,24 +42,29 @@ not in the repo).
 `family-seated.png`, 6×3 grid, 120×150 frames (scale_div 4), frame order unchanged:
 row 0 = Aunt Lisa, row 1 = Cousin Ray eating, row 2 = Grandma June.
 
-The pale wooden chair does not survive the cream-background flood fill, so the shipped
-silhouettes are character + chair/dither remnants. `extract_sleep_walk.py` rebuilds the
-sheet keeping only pixels that match the character's own palette (learned from the
-chairless `family-standing.jpeg` row, tolerance 16/channel), then a 3×3 majority filter
-and a connected-component pass (components < 15% of the body are dropped — this removes
-the leftover chair-leg slivers, e.g. the stick right of June). No halos: the mask never
-grows beyond the original foreground.
+Chair removal (manager rework; the first palette-matching version left the chairs and punched
+holes in faces). `extract_sleep_walk.py` builds the sheet with the same extraction as
+`extract_scene_extras.py`, so faces and clothes are untouched. Then, per unflipped frame (the
+chair is on the character's right), it removes:
+* warm wood-hue pixels in the chair zone (x > 63, below the top third of the figure);
+* everything right of the shins below the seat (x > 67, the chair legs);
+* dark chair-outline pixels touching removed wood (not on Ray's row, where his dark sweater
+  shading sits in the zone);
+* the 10 px left strip (bleed from the neighbouring cell);
+* small leftover components (< 12 % of the body).
+
+Faint 1 px chair-back traces may remain on a few frames. They sit behind the hips and are
+covered when a character sits on a room chair with its back as an occluder.
 
 Per frame: `anchor` = feet point as before `[60, 147]` (bottom-centre of the frame), and
 `seat` = hip/seat contact point in frame pixels (bottom of the buttocks where they rest
-on the chair seat; the chair plank is detected from the pre-cleanup chair mask when it
-survives, otherwise the hip band at 68% of the seated figure height):
+on the chair seat), one fixed point per character row:
 
 | frames | seat points (frame px) |
 |---|---|
-| Lisa 0..5 | y=107, x=66..68 |
-| Ray 6..11 | y=106, x=64..66 |
-| June 12..17 | y=108, x=66..67 |
+| Lisa 0..5 | [67, 107] |
+| Ray 6..11 | [65, 106] |
+| June 12..17 | [66, 108] |
 
 `poses`: `lisa_idle` [0..5], `ray_eat` [6..11], `june_idle` [12..17].
 

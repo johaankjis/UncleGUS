@@ -3,15 +3,16 @@
 
 The dining-table plates/food, pumpkins, gourds and wall art are left intact; only the
 loose floor plates/cups listed below are removed and the floorboard / rug texture is
-reconstructed underneath by copying real adjacent clean texture (no blur), along the
-board direction, with a short feathered blend so the patch edges do not seam.
+reconstructed underneath by directional inpainting: each masked pixel mixes the nearest clean
+floor pixels on both sides along the floorboard direction, so seams continue and no patch
+rectangle is visible. Masks follow each item's own pixels plus its shadow.
 
 Input:  web/assets/sprites/room.png  (as produced by scripts/art/extract_frames.py)
 Output: web/assets/sprites/room.png  (cleaned, deterministic, byte-identical on rerun)
 
 Usage:  python3 scripts/art/clean_room.py          (after extract_frames.py)
 
-Deterministic: fixed polygons + fixed source offsets; no randomness, no time.
+Deterministic: fixed rects/directions; no randomness, no time.
 """
 
 from __future__ import annotations
@@ -38,61 +39,76 @@ ROOM_PATH = ef.OUTPUT_DIR / "room.png"
 # Items are applied in order; later items may source from earlier cleaned areas.
 # The tabletop (fg-table strip x 472..672 plus its surrounds), the pumpkin/gourd group and
 # the wall pictures are NOT touched.
+# Each item: rect to search for the item's pixels, inpaint direction along the floorboards
+# (dx, dy) and optional full mask ('rect' or an ellipse (cx, cy, rx, ry)) for items that are
+# not light-coloured (mug, pie). Masks follow the item's own pixels (lum > 115), are dilated
+# by 4 px and extended by the item's cast shadow (+3, +4), so no rectangle edges remain.
 FLOOR_ITEMS = [
-    # two plates near the TV stand / plant, under where Cousin Ray stands (940,418)
-    {"name": "plate_tv_1",  "rect": [862, 377, 929, 417], "src": (-72, 0)},
-    {"name": "plate_tv_2",  "rect": [897, 402, 979, 446], "src": (0, 55)},
-    # stack of plates right of the front table leg, left of the sofa
-    {"name": "plate_stack", "rect": [909, 645, 987, 696], "src": (0, 55)},
-    # plate on the floor in front of the dining table
-    {"name": "plate_table_front_1", "rect": [342, 620, 410, 658], "src": (0, 45)},
-    # plate on the floor in front of the table, bottom of the room
-    {"name": "plate_table_front_2", "rect": [521, 709, 598, 756], "src": (0, -52)},
-    # mug left of the fireplace, on the floor
-    {"name": "mug_left",   "rect": [148, 488, 186, 522], "src": (0, 35)},
-    # small pie plate on the rug in front of the sofa arm (rug texture, elliptical)
-    {"name": "pie_plate_rug", "rect": [824, 601, 852, 626],
-     "ellipse": (838, 613, 14, 13), "src": (0, 35)},
+    {"name": "plate_tv_1",          "rect": [855, 372, 935, 420], "dir": (1, -0.5)},
+    {"name": "plate_tv_2_under_ray", "rect": [893, 398, 985, 450], "dir": (1, -0.5)},
+    {"name": "plate_stack_by_sofa", "rect": [905, 640, 992, 700], "dir": (1, 0.5)},
+    {"name": "plate_table_front_1", "rect": [338, 615, 415, 662], "dir": (1, 0.5)},
+    {"name": "plate_table_front_2", "rect": [516, 704, 604, 760], "dir": (1, -0.5)},
+    {"name": "mug_left",            "rect": [148, 488, 186, 522], "dir": (1, -0.5), "full": "rect"},
+    {"name": "pie_on_rug",          "rect": [816, 584, 878, 625], "dir": (1, 0.5), "full": (847, 604, 30, 20)},
 ]
-
-FEATHER = 0  # unused: hard mask; kept for documentation of the blending decision
-
-
-EXPAND = 2  # px: the removal rect is expanded by this so the plate's outer halo is fully
-            # covered and the patch boundary sits on real floor / rug on all sides
+LUM_ITEM = 115    # item pixels inside the rect
+GROW = 4          # mask dilation, px
+SAMPLE_MAX_LUM = 100  # only floor-dark pixels are used as inpainting samples
 
 
-def build_mask(item, w: int, h: int) -> np.ndarray:
-    """ boolean mask (True = repaint) for one floor item, expanded by EXPAND px """
-    x0, y0, x1, y1 = item["rect"]
-    x0, y0 = max(0, x0 - EXPAND), max(0, y0 - EXPAND)
-    x1, y1 = min(w, x1 + EXPAND), min(h, y1 + EXPAND)
-    m = np.zeros((h, w), dtype=bool)
-    m[y0:y1, x0:x1] = True
-    if "ellipse" in item:
-        cx, cy, rx, ry = item["ellipse"]
-        ys, xs = np.mgrid[y0:y1, x0:x1]
-        outside = ((xs + x0 - cx) / rx) ** 2 + ((ys + y0 - cy) / ry) ** 2 > 1.0
-        m[y0:y1, x0:x1] &= ~outside
-    return m
+def _dilate(m: np.ndarray, r: int) -> np.ndarray:
+    o = m.copy()
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            o |= np.roll(np.roll(m, dy, 0), dx, 1)
+    return o
 
 
-def fill_from(arr: np.ndarray, item: dict, mask: np.ndarray) -> np.ndarray:
-    """ copy real floor/rug texture from (x+dx, y+dy) over the masked area (hard edges;
-    the mask is expanded so the boundary never touches plate pixels) """
-    x0, y0, x1, y1 = item["rect"]
-    dx, dy = item["src"]
+def build_mask(arr: np.ndarray, item: dict) -> np.ndarray:
     h, w, _ = arr.shape
-    # source rect tracks the expanded mask rect
-    sx0, sy0 = max(0, x0 - EXPAND) + dx, max(0, y0 - EXPAND) + dy
-    sx1, sy1 = min(w, x1 + EXPAND) + dx, min(h, y1 + EXPAND) + dy
-    assert 0 <= sx0 and sx1 <= w and 0 <= sy0 and sy1 <= h, f"source out of bounds: {item['name']}"
-    src = arr[sy0:sy1, sx0:sx1]
+    x0, y0, x1, y1 = item["rect"]
+    lum = arr.mean(axis=2)
+    m = np.zeros((h, w), dtype=bool)
+    m[y0:y1, x0:x1] = lum[y0:y1, x0:x1] > LUM_ITEM
+    full = item.get("full")
+    if full == "rect":
+        m[y0:y1, x0:x1] = True
+    elif full:
+        cx, cy, rx, ry = full
+        yy, xx = np.mgrid[0:h, 0:w]
+        m |= ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1
+    for y in range(y0, y1):  # fill the item's interior row-wise
+        xs = np.where(m[y, x0:x1])[0]
+        if len(xs) > 1:
+            m[y, x0 + xs.min(): x0 + xs.max() + 1] = True
+    m = _dilate(m, GROW)
+    shadow = np.zeros_like(m)
+    shadow[4:, 3:] = m[:-4, :-3]
+    return m | shadow
+
+
+def inpaint(arr: np.ndarray, m: np.ndarray, d) -> np.ndarray:
+    """Each masked pixel = distance-weighted mix of the nearest clean floor pixel in both
+    directions along the board direction d, so board seams continue through the patch."""
+    h, w, _ = arr.shape
+    dx, dy = d
     out = arr.copy()
-    ys0, ys1 = max(0, y0 - EXPAND), min(h, y1 + EXPAND)
-    xs0, xs1 = max(0, x0 - EXPAND), min(w, x1 + EXPAND)
-    reg = mask[ys0:ys1, xs0:xs1]
-    out[ys0:ys1, xs0:xs1] = np.where(reg[..., None], src, out[ys0:ys1, xs0:xs1])
+    for y, x in zip(*np.where(m)):
+        hits = []
+        for sgn in (1, -1):
+            for k in range(1, 200):
+                xx, yy = int(round(x + sgn * dx * k)), int(round(y + sgn * dy * k))
+                if not (0 <= xx < w and 0 <= yy < h):
+                    break
+                if not m[yy, xx] and arr[yy, xx].mean() < SAMPLE_MAX_LUM:
+                    hits.append((k, arr[yy, xx]))
+                    break
+        if len(hits) == 2:
+            (k1, c1), (k2, c2) = hits
+            out[y, x] = (c1 * k2 + c2 * k1) // (k1 + k2)
+        elif hits:
+            out[y, x] = hits[0][1]
     return out
 
 
@@ -102,24 +118,23 @@ def assert_no_plates(arr: np.ndarray, item: dict) -> None:
     reg = arr[y0:y1, x0:x1]
     lum = reg.mean(axis=2)
     sat = reg.max(axis=2) - reg.min(axis=2)
-    near_white = (lum > 200) & (sat < 70)
-    n = int(near_white.sum())
-    assert n == 0, f"{item['name']}: {n} near-white pixels remain in ({x0},{y0})-({x1},{y1})"
+    n = int(((lum > 200) & (sat < 70)).sum())
+    assert n == 0, f"{item['name']}: {n} near-white pixels remain"
 
 
 def main() -> None:
     if not ROOM_PATH.is_file():
         raise FileNotFoundError(f"run scripts/art/extract_frames.py first: missing {ROOM_PATH}")
     im = Image.open(ROOM_PATH).convert("RGB")
-    before = np.array(im).astype(np.float32)
+    before = np.array(im).astype(np.int32)
     h, w, _ = before.shape
 
     after = before.copy()
     for item in FLOOR_ITEMS:
-        mask = build_mask(item, w, h)
-        after = fill_from(after, item, mask)
+        mask = build_mask(after, item)
+        after = inpaint(after, mask, item["dir"])
         assert_no_plates(after, item)
-        print(f"removed {item['name']}: rect={item['rect']} src_offset={item['src']}")
+        print(f"removed {item['name']}: rect={item['rect']} dir={item['dir']} masked_px={int(mask.sum())}")
 
     # before/after comparison sheet for eyeballing (scratch, not part of the repo assets)
     cmp_im = Image.new("RGB", (w, h * 2 + 4))

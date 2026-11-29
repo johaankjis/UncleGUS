@@ -198,58 +198,80 @@ def frame_point(src_pt, dx, dy, scale_div):
     return [(src_pt[0] + dx) // scale_div, (src_pt[1] + dy) // scale_div]
 
 
+SEAT_POINT = {0: [67, 107], 1: [65, 106], 2: [66, 108]}  # hip contact point per row (frame px)
+
+
+def _largest_components(alpha: np.ndarray, min_frac: float = 0.12) -> np.ndarray:
+    """4-connected components of `alpha`; keep the largest and any >= min_frac of it."""
+    h, w = alpha.shape
+    lab = np.zeros((h, w), np.int32)
+    sizes, n = {}, 0
+    for sy, sx in zip(*np.where(alpha)):
+        if lab[sy, sx]:
+            continue
+        n += 1
+        lab[sy, sx] = n
+        stack, c = [(sy, sx)], 0
+        while stack:
+            py, px = stack.pop()
+            c += 1
+            for qy, qx in ((py + 1, px), (py - 1, px), (py, px + 1), (py, px - 1)):
+                if 0 <= qy < h and 0 <= qx < w and alpha[qy, qx] and not lab[qy, qx]:
+                    lab[qy, qx] = n
+                    stack.append((qy, qx))
+        sizes[n] = c
+    if not sizes:
+        return alpha
+    big = max(sizes, key=sizes.get)
+    return np.isin(lab, [k for k, v in sizes.items() if k == big or v >= min_frac * sizes[big]])
+
+
 def build_seated_sheet() -> dict:
-    im = Image.open(SRC / "family-seated.jpeg").convert("RGB")
-    arr = np.array(im)
-    h, w, _ = arr.shape
-    cw, ch = w // 6, h // 3
-    bg = ef.sample_corner_bg(arr)
-
-    frame_w, frame_h, scale_div, bottom_pad = 120, 150, 4, 3
-    sheet = Image.new("RGBA", (frame_w * 6, frame_h * 3), (0, 0, 0, 0))
-    frames = []
-    for row in range(3):
-        palette = standing_palette(row)
-        for col in range(6):
-            cell = arr[row * ch:(row + 1) * ch, col * cw:(col + 1) * cw]
-            rgba, kept, chair, seat_src = remove_chair(cell, bg, palette)
-            frame_im, fmeta = ef.align_and_scale_frame(
-                rgba, kept, out_w=frame_w, out_h=frame_h,
-                scale_div=scale_div, anchor_mode="feet", bottom_pad_out=bottom_pad)
-            dest_x, dest_y = col * frame_w, row * frame_h
-            sheet.paste(frame_im, (dest_x, dest_y), frame_im)
-
-            # redo the alignment maths to translate the seat point into frame pixels
-            kys, kxs = np.where(kept)
-            x0, x1 = int(kxs.min()), int(kxs.max())
-            y0, y1 = int(kys.min()), int(kys.max())
-            body = kept[max(0, y1 - 150):y1 + 1]
-            bys, bxs = np.where(body)
-            src_ax = int(np.median(bxs)) if len(bxs) else (x0 + x1) // 2
-            src_ay = y1
-            canvas_w, canvas_h = frame_w * scale_div, frame_h * scale_div
-            dx = canvas_w // 2 - src_ax
-            dy = (canvas_h - bottom_pad * scale_div) - src_ay
-            seat = frame_point(seat_src, dx, dy, scale_div)
-            assert fmeta["anchor"] == [frame_w // 2, frame_h - bottom_pad]
-            frames.append({
-                "index": row * 6 + col, "row": row, "col": col,
-                "rect": [dest_x, dest_y, frame_w, frame_h],
-                "anchor": fmeta["anchor"], "seat": seat, "src_bbox": fmeta["src_bbox"],
-            })
-            print(f"  seated r{row}c{col}: kept={int(kept.sum())} chair={int(chair.sum())} "
-                  f"seat_src={seat_src} seat_frame={seat}")
+    """Seated family without the drawn chairs. Built with the same extraction as
+    extract_scene_extras.py (so faces/clothes are untouched), then per frame (unflipped: the
+    chair is to the character's right): remove warm wood-hue pixels in the chair zone
+    (x > 63, lower ~65% of the figure), everything below the seat to the right of the shins
+    (x > 67, chair legs), dark chair-outline pixels touching removed wood (not for Ray, whose
+    dark sweater shading sits in that zone), the 10 px left strip (bleed from the neighbouring
+    cell) and any small leftover components."""
+    meta, _ = ef.build_grid_sheet("family-seated.jpeg", "family-seated.png", cols=6, rows=3,
+                                  frame_w=120, frame_h=150, scale_div=4, bottom_pad_out=3,
+                                  is_character=True)
     path = OUT / "family-seated.png"
-    ef.save_optimized_png(sheet, path)
-    return {
-        "file": "family-seated.png", "source": "family-seated.jpeg",
-        "sheet_size": [frame_w * 6, frame_h * 3], "frame_size": [frame_w, frame_h],
-        "cols": 6, "rows": 3, "frames": frames,
-        "poses": {
-            "lisa_idle": list(range(0, 6)), "ray_eat": list(range(6, 12)),
-            "june_idle": list(range(12, 18)),
-        },
+    im = np.array(Image.open(path).convert("RGBA")).astype(np.int32)
+    for f in meta["frames"]:
+        x, y, w, h = f["rect"]
+        row = f["row"]
+        fr = im[y:y + h, x:x + w]
+        fr[:, :10, 3] = 0
+        a = fr[..., 3] > 0
+        ys, xs = np.where(a)
+        y0, y1 = int(ys.min()), int(ys.max())
+        r, g, b = fr[..., 0], fr[..., 1], fr[..., 2]
+        yy, xx = np.mgrid[0:h, 0:w]
+        zone = (xx > 63) & (yy > y0 + (0.40 if row == 1 else 0.32) * (y1 - y0))
+        wood = a & (r > g + 12) & (g >= b - 4) & (r - b > 25) & (r < 200)
+        chair = wood & zone
+        expand = 0 if row == 1 else 2
+        for _ in range(expand):
+            nb = np.zeros_like(chair)
+            nb[1:] |= chair[:-1]; nb[:-1] |= chair[1:]; nb[:, 1:] |= chair[:, :-1]; nb[:, :-1] |= chair[:, 1:]
+            chair |= nb & a & zone & (r < 110) & (r >= b) & (g >= b - 6)
+        chair |= a & (xx > 67) & (yy > SEAT_POINT[row][1] + 2)
+        for _ in range(0 if row == 1 else 3):
+            nb = np.zeros_like(chair)
+            nb[1:] |= chair[:-1]; nb[:-1] |= chair[1:]; nb[:, 1:] |= chair[:, :-1]; nb[:, :-1] |= chair[:, 1:]
+            chair |= nb & zone & a & (fr[..., :3].sum(-1) < 210) & (r >= b - 2)
+        fr[chair, 3] = 0
+        keep = _largest_components(fr[..., 3] > 0)
+        fr[~keep, 3] = 0
+        f["seat"] = list(SEAT_POINT[row])
+    ef.save_optimized_png(Image.fromarray(im.astype(np.uint8), "RGBA"), path)
+    meta["poses"] = {
+        "lisa_idle": list(range(0, 6)), "ray_eat": list(range(6, 12)),
+        "june_idle": list(range(12, 18)),
     }
+    return meta
 
 
 def keep_main_body(sheet_name: str, meta: dict) -> None:
