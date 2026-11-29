@@ -298,3 +298,46 @@ describe('room: PIE_FRAME_ORDER (stage -> pie.png frame)', () => {
     assert.equal(PIE_FRAME_ORDER[PIE_STAGES - 1], 7);
   });
 });
+
+describe('room: renderer effect timers end (rAF clock vs Date.now regression)', () => {
+  it('VHS overlay and notebook glow clear after their windows even though rAF passes page-relative timestamps', async () => {
+    const { createRoomRenderer } = await import('../room.js');
+    const ctxStub = new Proxy({}, {
+      get: (t, k) => (k in t ? t[k] : () => ({ addColorStop() {} })),
+      set: (t, k, v) => { t[k] = v; return true; },
+    });
+    const classSet = () => {
+      const s = new Set();
+      return { add: (c) => s.add(c), remove: (c) => s.delete(c), toggle: (c, on) => (on ? s.add(c) : s.delete(c)), contains: (c) => s.has(c) };
+    };
+    const canvas = { width: 1376, height: 768, getContext: () => ctxStub, addEventListener() {}, removeEventListener() {}, getBoundingClientRect: () => ({ width: 0, height: 0 }) };
+    const vhsOverlayEl = { hidden: true, classList: classSet() };
+    const notebookIndicatorEl = { hidden: true, classList: classSet(), textContent: '' };
+
+    let rafCb = null;
+    const realRaf = globalThis.requestAnimationFrame;
+    const realCaf = globalThis.cancelAnimationFrame;
+    const realNow = Date.now;
+    let fakeNow = 1_796_000_000_000; // epoch ms
+    globalThis.requestAnimationFrame = (cb) => { rafCb = cb; return 1; };
+    globalThis.cancelAnimationFrame = () => {};
+    Date.now = () => fakeNow;
+    try {
+      const room = createRoomRenderer({ canvas, vhsOverlayEl, notebookIndicatorEl, spritesBaseUrl: 'data:' });
+      room.triggerVhsRewind();
+      room.triggerMemoryRecall('test');
+      rafCb(500); // rAF high-res timestamp: ms since page load
+      assert.ok(vhsOverlayEl.classList.contains('is-rewinding'), 'rewind visible inside its window');
+      fakeNow += 10_000; // well past both windows
+      rafCb(10_500);
+      assert.equal(vhsOverlayEl.classList.contains('is-rewinding'), false, 'rewind must end');
+      assert.equal(vhsOverlayEl.hidden, true);
+      assert.equal(notebookIndicatorEl.classList.contains('is-glowing'), false, 'notebook glow must end');
+      room.destroy();
+    } finally {
+      Date.now = realNow;
+      globalThis.requestAnimationFrame = realRaf;
+      globalThis.cancelAnimationFrame = realCaf;
+    }
+  });
+});

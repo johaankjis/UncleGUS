@@ -350,6 +350,7 @@ export function createRoomRenderer({
   let currentState = null;
   let gusAnim = selectGusAnimation({ mood: 'CONTENT', activity: 'at_table' });
   let pieStage = 2;
+  let stateAppliedMs = Date.now();
   let prevRollbackSnap = null;
   let prevMemorySnap = null;
 
@@ -426,6 +427,7 @@ export function createRoomRenderer({
   function applyState(state, nowMs = Date.now()) {
     if (!state || typeof state !== 'object') return;
     currentState = state;
+    stateAppliedMs = nowMs;
 
     gusAnim = selectGusAnimation(state);
     pieStage = mapStomachToPieStage(state);
@@ -525,7 +527,7 @@ export function createRoomRenderer({
     const uptimeS = Number(currentState?.raw?.uptime_s) || 0;
     const effectiveSec = isRewinding
       ? uptimeS - ((nowMs - vhsStartedMs) / 1000) * 900 // Spin rapidly backward during VHS rewind!
-      : uptimeS + (nowMs / 1000);
+      : uptimeS + Math.max(0, nowMs - stateAppliedMs) / 1000;
 
     const minuteAngle = ((effectiveSec / 60) % 60) * ((Math.PI * 2) / 60) - Math.PI / 2;
     const hourAngle = ((effectiveSec / 720) % 12) * ((Math.PI * 2) / 12) - Math.PI / 2;
@@ -631,8 +633,12 @@ export function createRoomRenderer({
     targetCtx.restore();
   }
 
-  function renderFrame(nowMs = Date.now()) {
+  // requestAnimationFrame passes a page-load-relative timestamp, but every effect deadline
+  // (vhsUntilMs, notebookRecallUntilMs, propHistory) is epoch ms from Date.now(). Ignore
+  // the rAF argument so both sides use one clock; otherwise effects never end.
+  function renderFrame() {
     if (isDestroyed) return;
+    const nowMs = Date.now();
 
     const isRewinding = nowMs < vhsUntilMs;
     const isNotebookGlowing =
