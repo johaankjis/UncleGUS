@@ -13,6 +13,7 @@ import { readFileSync, statSync } from 'node:fs';
 
 import {
   PIE_STAGES,
+  PIE_FRAME_ORDER,
   selectGusAnimation,
   mapStomachToPieStage,
   detectRollbackEdge,
@@ -285,5 +286,15 @@ describe('room: computeAnimationFrame & mock M4 demo controls', () => {
       totalBytes += st.size;
     }
     assert.ok(totalBytes < 3 * 1024 * 1024, `Expected total sprites < 3 MB, got ${totalBytes}`);
+  });
+});
+
+describe('room: PIE_FRAME_ORDER (stage -> pie.png frame)', () => {
+  it('is a permutation of the 8 frames that starts whole and ends with crumbs', () => {
+    assert.equal(PIE_FRAME_ORDER.length, PIE_STAGES);
+    assert.deepEqual([...PIE_FRAME_ORDER].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(PIE_FRAME_ORDER[0], 0);
+    assert.equal(PIE_FRAME_ORDER[1], 5); // sliced but complete comes before slices are eaten
+    assert.equal(PIE_FRAME_ORDER[PIE_STAGES - 1], 7);
   });
 });

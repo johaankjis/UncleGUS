@@ -6,7 +6,10 @@
 
 import { MOODS, clamp } from './state_view.js';
 
-export const PIE_STAGES = 8; // Frames 0..7 in pie.png (0 = full pie, 7 = empty crumbs)
+export const PIE_STAGES = 8; // Stages 0..7 (0 = full pie, 7 = empty crumbs)
+// pie.jpeg is not drawn in eating order: frame 5 is the whole pie cut into slices and
+// frame 4 already has two slices gone. Map consumption stage -> pie.png frame index.
+export const PIE_FRAME_ORDER = Object.freeze([0, 5, 1, 2, 3, 4, 6, 7]);
 export const VHS_DURATION_MS = 1800; // Duration of the active VHS rewind climax
 export const VHS_REDUCED_DURATION_MS = 900; // Shorter, toned-down duration when prefers-reduced-motion
 export const NOTEBOOK_RECALL_DURATION_MS = 2600; // Duration of notebook open/glow/flip sequence
@@ -683,7 +686,7 @@ export function createRoomRenderer({
       const progress = clamp((nowMs - vhsStartedMs) / Math.max(1, vhsUntilMs - vhsStartedMs), 0, 1);
       displayPieStage = Math.max(0, Math.round(pieStage * (1 - progress)));
     }
-    drawSprite(ctx, 'pie', displayPieStage, 'pie');
+    drawSprite(ctx, 'pie', PIE_FRAME_ORDER[displayPieStage] ?? displayPieStage, 'pie');
 
     // 5. Notebook (soul memory) prop
     // Idle = open book (frame 2); during memory recall / rollback = flips and glows (0->1->2->3->4->3->4->5->2)
