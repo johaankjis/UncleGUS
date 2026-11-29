@@ -177,6 +177,11 @@ export function createMockAdapter({
     return pool[nextIdx];
   }
 
+  let overrideStomachPct = null;
+  let customLessons = null;
+  let customSeqBoost = 0;
+  let customRollbackCount = 0;
+
   function buildStateSnapshot() {
     const now = nowFn();
     const mood = getCurrentMood();
@@ -187,8 +192,14 @@ export function createMockAdapter({
     const waveB = Math.cos(tickCount * 0.5) * 1.8;
 
     const disk_pct = round1(preset.baseVitals.disk_pct + waveB * 0.3);
-    const pantry_pct = round1(preset.baseVitals.pantry_pct + waveA * 0.6);
-    const stomach_pct = round1(Math.max(disk_pct, pantry_pct));
+    const pantry_pct =
+      overrideStomachPct !== null
+        ? round1(overrideStomachPct)
+        : round1(preset.baseVitals.pantry_pct + waveA * 0.6);
+    const stomach_pct =
+      overrideStomachPct !== null
+        ? round1(overrideStomachPct)
+        : round1(Math.max(disk_pct, pantry_pct));
     const cpu_pct = round1(
       mood === 'HEATED'
         ? Math.max(85.5, preset.baseVitals.cpu_pct + waveA)
@@ -196,6 +207,18 @@ export function createMockAdapter({
     );
     const mem_pct = round1(preset.baseVitals.mem_pct + waveB * 0.5);
     const uptime_s = Math.round(Math.max(0, (now.getTime() - bootTime.getTime()) / 1000) * 10) / 10;
+
+    const baseSeq = preset.rollback.detected ? 45 : 41;
+    const activeLessons = customLessons !== null ? customLessons : [...(preset.lessons || [])];
+    const detectedAt =
+      customRollbackCount > 0 && preset.rollback.detected
+        ? toIsoSeconds(now)
+        : preset.rollback.detected_at || null;
+    const restoreId = preset.rollback.detected
+      ? customRollbackCount > 0
+        ? `mock-restore-${customRollbackCount}`
+        : 'mock-restore'
+      : null;
 
     return {
       mood,
@@ -219,17 +242,17 @@ export function createMockAdapter({
       last_wake: { ...preset.last_wake },
       last_chat_at: lastChatAtIso,
       brain: { mode: 'canned', model: null },
-      seq: preset.rollback.detected ? 45 : 41,
+      seq: baseSeq + customSeqBoost,
       rollback: {
         detected: Boolean(preset.rollback.detected),
         active: Boolean(preset.rollback.detected),
-        detected_at: preset.rollback.detected_at || null,
+        detected_at: detectedAt,
         lost: (preset.rollback.lost || []).map((x) => ({ ...x })),
-        restore_id: preset.rollback.detected ? 'mock-restore' : null,
+        restore_id: restoreId,
         diverged: false,
       },
       plan: { guests: [] },
-      lessons: [...(preset.lessons || [])],
+      lessons: activeLessons,
       degraded: false,
       memory: {
         soul: 'gus',
@@ -305,6 +328,7 @@ export function createMockAdapter({
       const reply = pickNextReply(activeMood);
       currentSpeech = reply;
       lastChatAtIso = nowIso;
+      customSeqBoost += 1;
 
       messages.push({
         role: 'gus',
@@ -351,6 +375,54 @@ export function createMockAdapter({
 
     getPinnedMood() {
       return pinnedMood;
+    },
+
+    setStomach(ratioOrPct) {
+      if (ratioOrPct === null || ratioOrPct === undefined) {
+        overrideStomachPct = null;
+        return null;
+      }
+      const num = Number(ratioOrPct);
+      if (!Number.isFinite(num)) return overrideStomachPct;
+      const pct = num <= 1 && num >= 0 ? num * 100 : num;
+      overrideStomachPct = round1(Math.max(0, Math.min(100, pct)));
+      return overrideStomachPct;
+    },
+
+    cycleStomach() {
+      const steps = [10, 28, 45, 62, 78, 92, 100, 0];
+      const current = overrideStomachPct ?? 31;
+      const nextIdx = (steps.findIndex((s) => Math.abs(s - current) < 8) + 1) % steps.length;
+      overrideStomachPct = steps[nextIdx];
+      return overrideStomachPct;
+    },
+
+    recallMemory() {
+      customSeqBoost += 1;
+      const extraPool = [
+        'Installing fancy_gravy got me rolled back. Never again.',
+        'Never let Cousin Greg near the Sprite checkpoint button before dessert.',
+        'Thanksgiving 2019: 4 invites sent via spritesoul.once() — never double-send.',
+      ];
+      const base = customLessons || [...(MOOD_PRESETS[getCurrentMood()]?.lessons || [])];
+      const nextLesson = extraPool[customSeqBoost % extraPool.length];
+      if (!base.includes(nextLesson)) {
+        customLessons = [...base, nextLesson];
+      } else {
+        customLessons = [...base];
+      }
+      currentSpeech = `I remember everything in my soul notebook: "${nextLesson}"`;
+      lastChatAtIso = toIsoSeconds(nowFn());
+      return customLessons;
+    },
+
+    triggerRollback() {
+      customRollbackCount += 1;
+      customSeqBoost += 1;
+      pinnedMood = 'SHOOK';
+      moodIndex = MOODS.indexOf('SHOOK');
+      currentSpeech = pickNextReply('SHOOK');
+      return getCurrentMood();
     },
   };
 }

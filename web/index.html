@@ -58,27 +58,31 @@
   <section id="mock-toolbar" class="mock-toolbar" aria-label="Mock mode controls" hidden>
     <div class="mock-toolbar-left">
       <span class="mock-badge">MOCK MODE (?mock=1)</span>
-      <span class="mock-hint">Simulating the Gus API (M2 memory included) with live fluctuating vitals.</span>
+      <span class="mock-hint">Keys: <code>1-6</code> mood • <code>P</code> pie/stomach • <code>M</code> memory recall • <code>R</code> VHS rollback</span>
     </div>
-    <div class="mock-toolbar-controls" role="group" aria-label="Inspect mood states">
-      <button type="button" class="mock-mood-btn is-active" data-mock-mood="AUTO">Auto-Cycle</button>
+    <div class="mock-toolbar-controls" role="group" aria-label="Inspect mood and room states">
+      <button type="button" class="mock-mood-btn is-active" data-mock-mood="AUTO">Auto</button>
       <button type="button" class="mock-mood-btn" data-mock-mood="CONTENT">CONTENT</button>
       <button type="button" class="mock-mood-btn" data-mock-mood="STUFFED">STUFFED</button>
       <button type="button" class="mock-mood-btn" data-mock-mood="HEATED">HEATED</button>
       <button type="button" class="mock-mood-btn" data-mock-mood="DROWSY">DROWSY</button>
       <button type="button" class="mock-mood-btn" data-mock-mood="GROGGY">GROGGY</button>
       <button type="button" class="mock-mood-btn" data-mock-mood="SHOOK">SHOOK</button>
+      <span class="mock-divider" aria-hidden="true">|</span>
+      <button type="button" id="mock-pie-btn" class="mock-action-btn" title="Cycle stomach fullness &amp; pumpkin pie slices (Key: P)">🥧 Eat Pie</button>
+      <button type="button" id="mock-memory-btn" class="mock-action-btn" title="Trigger soul notebook recall &amp; lesson (Key: M)">📓 Recall Memory</button>
+      <button type="button" id="mock-rollback-btn" class="mock-action-btn mock-action-rewind" title="Simulate checkpoint restore &amp; VHS rewind (Key: R)">◀◀ VHS Rewind</button>
     </div>
   </section>
 
   <main class="dining-room-layout" id="app-main">
-    <!-- Left Column: Uncle Gus Character, Mood & Body Vitals -->
+    <!-- Left Column: Uncle Gus 2.5D Pixel-Art Room, Mood & Body Vitals -->
     <section class="gus-column" aria-labelledby="gus-character-heading">
-      <!-- Character & Mood Stage Card -->
+      <!-- Character & 2.5D Pixel-Art Room Stage Card -->
       <article class="card character-card" id="character-card">
         <div class="character-header">
           <div>
-            <h2 id="gus-character-heading" class="card-title">Uncle Gus at the Table</h2>
+            <h2 id="gus-character-heading" class="card-title">Uncle Gus's Thanksgiving Room</h2>
             <p class="character-bio">
               Old enough to remember Thanksgiving 2019. Warm, dramatic, a little petty, deeply loyal.
             </p>
@@ -88,85 +92,47 @@
           </div>
         </div>
 
-        <!-- 2D CSS/SVG Character Stage with distinct visual per mood -->
-        <div class="avatar-stage" id="avatar-stage" data-mood="CONTENT">
-          <!-- Atmospheric background accents -->
+        <!-- M4 Animated 2.5D Pixel-Art Thanksgiving Room Stage -->
+        <div class="avatar-stage room-stage" id="avatar-stage" data-mood="CONTENT">
+          <!-- Atmospheric & VHS Rewind overlay layers -->
           <div class="stage-backdrop" aria-hidden="true">
             <div class="steam-plume steam-left"></div>
             <div class="steam-plume steam-right"></div>
             <div class="zzz-cloud"><span>Z</span><span>z</span><span>z</span></div>
-            <div class="rewind-glitch-bar">◄◄ VHS CHECKPOINT REWIND</div>
+            <div class="rewind-glitch-bar">◀◀ REWIND</div>
           </div>
 
-          <!-- Uncle Gus 2D Illustrated Avatar -->
-          <div class="gus-figure" aria-hidden="true">
-            <svg class="gus-svg" viewBox="0 0 260 230" xmlns="http://www.w3.org/2000/svg">
-              <!-- Chair Back -->
-              <rect x="48" y="45" width="164" height="145" rx="18" class="svg-chair-back" />
-              <rect x="58" y="55" width="144" height="125" rx="12" class="svg-chair-inset" />
+          <div class="room-canvas-viewport" id="room-canvas-viewport">
+            <canvas
+              id="room-canvas"
+              class="room-canvas"
+              width="1376"
+              height="768"
+              aria-label="2.5D pixel-art Thanksgiving dining room with Uncle Gus, fireplace, football TV, pumpkin pie, and soul notebook"
+            ></canvas>
 
-              <!-- Gus Torso / Sweater & Belly (expands when STUFFED) -->
-              <g class="gus-torso-group">
-                <ellipse cx="130" cy="175" rx="68" ry="48" class="svg-sweater" />
-                <!-- Plaid/Argyle vest detail -->
-                <path d="M95 140 L130 185 L165 140" fill="none" stroke-width="4" class="svg-vest-trim" />
-                <!-- Belt & Buckle (undone when STUFFED) -->
-                <rect x="68" y="190" width="124" height="12" rx="4" class="svg-belt" />
-                <rect x="120" y="187" width="20" height="18" rx="3" class="svg-buckle" />
-              </g>
+            <!-- Interactive prop HUD badges inside the 2.5D room -->
+            <div class="room-prop-hud">
+              <span id="pie-stage-indicator" class="room-hud-pill" title="Pumpkin pie consumption maps to stomach fullness">
+                Pie: 5/7 slices
+              </span>
+              <span id="notebook-recall-indicator" class="room-hud-pill notebook-hud-pill" hidden>
+                ✨ Soul Notebook Recalled
+              </span>
+            </div>
 
-              <!-- Head & Ears -->
-              <g class="gus-head-group">
-                <circle cx="80" cy="96" r="11" class="svg-skin" />
-                <circle cx="180" cy="96" r="11" class="svg-skin" />
-                <ellipse cx="130" cy="95" rx="50" ry="46" class="svg-skin svg-face" />
-
-                <!-- Hair tufts (silver-gray) -->
-                <path d="M80 78 Q72 56 94 54" class="svg-hair" />
-                <path d="M180 78 Q188 56 166 54" class="svg-hair" />
-                <path d="M118 49 Q130 40 142 49" class="svg-hair" />
-
-                <!-- Rosy cheeks / Flush -->
-                <ellipse cx="97" cy="105" rx="10" ry="6" class="svg-cheek" />
-                <ellipse cx="163" cy="105" rx="10" ry="6" class="svg-cheek" />
-
-                <!-- Glasses frames -->
-                <g class="gus-glasses">
-                  <rect x="92" y="79" width="32" height="24" rx="6" class="svg-glasses" />
-                  <rect x="136" y="79" width="32" height="24" rx="6" class="svg-glasses" />
-                  <line x1="124" y1="90" x2="136" y2="90" class="svg-glasses" />
-                </g>
-
-                <!-- Eyes: open vs half-lidded vs closed vs wide shook -->
-                <g class="gus-eyes">
-                  <circle cx="108" cy="91" r="4.5" class="svg-pupil eye-open" />
-                  <circle cx="152" cy="91" r="4.5" class="svg-pupil eye-open" />
-                  <!-- Eyelids for DROWSY / GROGGY -->
-                  <line x1="97" y1="91" x2="119" y2="91" class="svg-eyelid" />
-                  <line x1="141" y1="91" x2="163" y2="91" class="svg-eyelid" />
-                </g>
-
-                <!-- Eyebrows (expressive per mood) -->
-                <path d="M94 74 Q108 69 121 74" class="svg-brow brow-left" />
-                <path d="M139 74 Q152 69 166 74" class="svg-brow brow-right" />
-
-                <!-- Nose -->
-                <ellipse cx="130" cy="100" rx="8" ry="6" class="svg-nose" />
-
-                <!-- Walrus Mustache -->
-                <path d="M100 116 Q115 106 130 113 Q145 106 160 116 Q155 126 130 121 Q105 126 100 116 Z" class="svg-mustache" />
-
-                <!-- Mouth (changes per mood) -->
-                <path d="M116 125 Q130 134 144 125" class="svg-mouth mouth-smile" />
-                <ellipse cx="130" cy="127" rx="8" ry="6" class="svg-mouth mouth-open" />
-                <path d="M116 129 Q130 121 144 129" class="svg-mouth mouth-frown" />
-              </g>
-
-              <!-- Table Edge & Thanksgiving Plate -->
-              <rect x="20" y="204" width="220" height="22" rx="6" class="svg-table" />
-              <ellipse cx="130" cy="206" rx="44" ry="8" class="svg-plate" />
-              <path d="M108 204 Q130 184 152 204 Z" class="svg-turkey-roast" />
-            </svg>
+            <!-- Full VHS Checkpoint Rewind Overlay (triggered on rollback edge) -->
+            <div id="vhs-rewind-overlay" class="vhs-rewind-overlay" aria-live="assertive" hidden>
+              <div class="vhs-scanlines"></div>
+              <div class="vhs-tracking-bar"></div>
+              <div class="vhs-osd-top">
+                <span class="vhs-osd-play">◀◀ REWIND</span>
+                <span class="vhs-osd-time">SP • CHKPT-RESTORE</span>
+              </div>
+              <div class="vhs-osd-bottom">
+                “You can roll back the machine. I remember.”
+              </div>
+            </div>
           </div>
 
           <!-- Activity & Mood Tag inside stage -->
