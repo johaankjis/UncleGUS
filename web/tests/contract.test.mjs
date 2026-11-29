@@ -9,7 +9,7 @@ import { mapStateToViewModel } from '../state_view.js';
 
 describe('M4B contract: constants', () => {
   it('pins version, panels and the six required hotspot mappings', () => {
-    assert.equal(CONTRACT_VERSION, 'm4b-1');
+    assert.equal(CONTRACT_VERSION, 'm4b-2');
     assert.deepEqual([...PANEL_IDS], ['chat', 'memory', 'body', 'clock', 'planning']);
     assert.deepEqual([...BODY_PAGES], ['stomach', 'temper', 'heartbeat']);
     const map = Object.fromEntries(Object.entries(HOTSPOTS).map(([k, v]) => [k, [v.panel, v.page ?? null]]));

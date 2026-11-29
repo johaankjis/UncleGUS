@@ -205,17 +205,31 @@ describe('panels: planning view', () => {
 
   it('maps guests exactly as the API returns them', () => {
     const view = planningView(sampleState({
-      plan: { guests: [
-        { name: 'Aunt Lisa', dish: 'stuffing', invited: true },
-        { name: 'Cousin Greg', dish: '', invited: false },
-      ] },
+      plan: {
+        guests: [
+          { id: 'aunt-lisa', name: 'Aunt Lisa', dish: 'stuffing',
+            email: 'l***@example.com', invite: { status: 'done', at: '2026-11-28T18:20:00Z' } },
+          { id: 'cousin-greg', name: 'Cousin Greg', dish: '',
+            email: null, invite: null },
+        ],
+        delivery: 'mock',
+        event_year: 2026,
+        updated_at: '2026-11-28T18:00:00Z',
+      },
       family: [{ name: 'Grandma', sprite: 'uncle-gma' }],
     }));
-    assert.deepEqual(view.guestRows, [
-      { name: 'Aunt Lisa', dish: 'stuffing', invited: true },
-      { name: 'Cousin Greg', dish: '', invited: false },
-    ]);
+    assert.deepEqual(view.guestRows[0], {
+      id: 'aunt-lisa', name: 'Aunt Lisa', dish: 'stuffing',
+      emailMasked: 'l***@example.com',
+      invite: { status: 'done', at: '2026-11-28T18:20:00Z' },
+      chip: { state: 'done', label: 'sent 2026-11-28 18:20:00Z' },
+    });
+    assert.equal(view.guestRows[1].name, 'Cousin Greg');
+    assert.deepEqual(view.guestRows[1].chip, { state: 'none', label: 'not invited yet' });
     assert.equal(view.familyCount, 1);
+    assert.equal(view.delivery, 'mock');
+    assert.equal(view.isMockDelivery, true);
+    assert.equal(view.eventYear, 2026);
   });
 
   it('is honest about a missing state', () => {

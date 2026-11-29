@@ -43,6 +43,7 @@ function buildMessageRow(msg, index) {
   }
   if (msg.timeLabel) meta.append(el('span', { className: 'chat-time' }, msg.timeLabel));
   if (msg.lost) meta.append(el('span', { className: 'chat-lost-badge' }, 'lost in the rewind'));
+  if (msg.recovered) meta.append(el('span', { className: 'chat-recovered-badge' }, 'recovered after rewind'));
   if (msg.pending) meta.append(el('span', { className: 'chat-pending-badge' }, 'sending…'));
   row.append(meta, el('div', { className: 'chat-bubble' }, msg.text));
   return row;
@@ -140,7 +141,7 @@ export function createChatBook({ store, panels, actions }) {
     const scroller = frame.left.scroll;
     const stick = isNearBottom(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
 
-    const key = JSON.stringify([messages.map((m) => [m.id, m.text, m.role, m.lost, m.pending, m.mood, m.source]), store.isSending()]);
+    const key = JSON.stringify([messages.map((m) => [m.id, m.text, m.role, m.lost, m.recovered, m.pending, m.mood, m.source]), store.isSending()]);
     if (log.dataset.key === key) {
       // Even on cache hit, a fresh open should land at the newest message.
       if (first) autoscrollAfterRender({ stick: true, first: true });

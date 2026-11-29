@@ -61,8 +61,19 @@ function assertValidContractState(state) {
   assert.ok(Array.isArray(state.lessons) && state.lessons.every((x) => typeof x === 'string'));
   assert.equal(typeof state.degraded, 'boolean');
   assert.ok(['local-file', 'upstash'].includes(state.memory.backend));
-  // Still-reserved placeholders
-  assert.deepEqual(state.plan, { guests: [] });
+  // M3B: the plan is a real view (masked emails, ledger invite status) and
+  // the permanent rollback history is a list of restore records.
+  assert.ok(state.plan && typeof state.plan === 'object');
+  assert.ok(Array.isArray(state.plan.guests));
+  assert.ok(['mock', 'resend'].includes(state.plan.delivery));
+  assert.equal(typeof state.plan.event_year, 'number');
+  assert.ok(Array.isArray(state.rollback_history));
+  for (const rec of state.rollback_history) {
+    assert.ok(typeof rec.restore_id === 'string');
+    assert.equal(typeof rec.detected_at, 'string');
+    assert.ok(Array.isArray(rec.lost_kinds));
+    assert.equal(typeof rec.diverged, 'boolean');
+  }
   assert.deepEqual(state.family, []);
 }
 

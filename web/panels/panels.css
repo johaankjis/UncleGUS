@@ -883,3 +883,159 @@
   .pixel-btn-tab { padding: 8px 6px; }
   .chat-input { font-size: 14px; }
 }
+/* ------------------------------------------------ M3B: chat recovered marker */
+.chat-recovered-badge {
+  color: var(--c-frost);
+  font-weight: bold;
+  text-transform: uppercase;
+}
+.is-recovered .chat-bubble {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+/* ------------------------------------------------ M3B: planning book */
+.delivery-badge {
+  display: inline-block;
+  padding: 3px 8px;
+  font-family: var(--font-ui);
+  font-size: 9px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  background: rgba(200, 144, 43, 0.18);
+  border: 2px solid var(--c-cranberry);
+  color: var(--c-cranberry);
+}
+.delivery-badge[data-delivery='resend'] {
+  border-color: var(--c-cranberry);
+  background: var(--c-cranberry);
+  color: #fff;
+}
+
+.plan-guest-list { gap: 10px; }
+
+.plan-guest-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.plan-guest-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.plan-email-masked {
+  font-family: var(--font-ui);
+  font-size: 10px;
+  color: var(--c-ink-soft);
+}
+
+.invite-chip {
+  margin-left: auto;
+  padding: 2px 7px;
+  font-family: var(--font-ui);
+  font-size: 9px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  border: 2px solid var(--c-ink-soft);
+  color: var(--c-ink-soft);
+}
+.invite-chip[data-state='done'] { border-color: var(--c-sage); color: var(--c-sage); }
+.invite-chip[data-state='human'] { border-color: var(--c-cranberry); color: var(--c-cranberry); }
+.invite-chip[data-state='failed'] {
+  border-color: var(--c-cranberry);
+  color: var(--c-cranberry);
+  background: rgba(200, 144, 43, 0.14);
+}
+
+.plan-guest-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.plan-dish-input { flex: 1; min-width: 0; }
+
+.plan-mini-btn { min-height: 0; padding: 5px 8px; font-size: 10px; }
+.plan-remove-btn { color: var(--c-cranberry); }
+
+.plan-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 3px solid rgba(59, 42, 29, 0.2);
+  background: rgba(59, 42, 29, 0.04);
+}
+
+.plan-input {
+  padding: 7px 9px;
+  font-family: var(--font-book);
+  font-size: 14px;
+  color: var(--c-ink);
+  background: #fbf0d6;
+  border: 3px solid var(--c-ink-soft);
+}
+
+.plan-error {
+  margin: 0;
+  padding: 6px 8px;
+  font-family: var(--font-ui);
+  font-size: 10px;
+  color: var(--c-cranberry);
+  border: 2px solid var(--c-cranberry);
+}
+
+.plan-add-btn, .plan-invite-btn { width: 100%; }
+
+.plan-invites { display: flex; flex-direction: column; gap: 8px; }
+
+.invite-confirm-note {
+  margin: 0;
+  font-family: var(--font-book);
+  font-size: 15px;
+  font-weight: bold;
+  color: var(--c-ink);
+}
+
+.invite-confirm-row { display: flex; gap: 8px; }
+
+.invite-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.invite-result {
+  padding: 6px 8px;
+  font-family: var(--font-book);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--c-ink);
+  background: rgba(59, 42, 29, 0.05);
+  border: 2px solid rgba(59, 42, 29, 0.16);
+}
+
+/* ------------------------------------------------ M3B: memory book history */
+.restore-history-section { display: flex; flex-direction: column; gap: 8px; }
+
+.restore-record {
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: var(--font-book);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--c-ink);
+  background: rgba(59, 42, 29, 0.05);
+  border-left: 6px solid var(--c-frost);
+}

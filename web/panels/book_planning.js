@@ -1,34 +1,136 @@
-// web/panels/book_planning.js — the dinner plan book (Worker B).
+// web/panels/book_planning.js — the dinner plan book (Worker B, M3B).
 //
-// Renders `plan.guests` and `family` EXACTLY as the API returns them. Both
-// are empty arrays today, so the pages carry warm, honest empty states —
-// no invented guests, dishes or RSVPs. The right page also points at what
-// Gus can already do (chat + his memory notebook) with real jump links.
+// Left page: the guest list with dish + invite status chip, the add-guest
+// form (name, optional email + dish) and per-guest controls (assign dish,
+// remove). Right page: the invitations (confirm -> per-guest results), the
+// family (other Sprites, still honest/empty) and the jump links.
+//
+// All data is real: raw.plan (masked emails, ledger invite status) through
+// planningView(), every change through actions.plan (both adapters). No
+// fabricated guests, no fake "sent". While delivery is mock the book says
+// so, loudly: "Mock mail — nothing really sent".
 
 import { el, setText } from './pixel.js';
 import { createBookFrame } from './frame.js';
-import { planningView } from './helpers.js';
+import { planningView, inviteResultLine } from './helpers.js';
 
-function guestRow(guest) {
-  const invited = guest.invited
-    ? el('span', { className: 'guest-rsvp rsvp-yes' }, 'invited')
-    : el('span', { className: 'guest-rsvp rsvp-no' }, 'not invited yet');
+function guestRow(guest, { onAssignDish, onRemove }) {
+  const dishInput = el('input', {
+    className: 'plan-input plan-dish-input',
+    type: 'text',
+    maxlength: '60',
+    'aria-label': `Dish for ${guest.name}`,
+    placeholder: 'dish…',
+  });
+  dishInput.value = guest.dish || '';
+  const setDish = el('button', {
+    className: 'pixel-btn pixel-btn-parchment plan-mini-btn',
+    type: 'button',
+    title: `Assign the dish for ${guest.name}`,
+    onclick: () => onAssignDish(guest, dishInput.value),
+  }, 'set');
+  const removeBtn = el('button', {
+    className: 'pixel-btn pixel-btn-parchment plan-mini-btn plan-remove-btn',
+    type: 'button',
+    title: `Remove ${guest.name} from the plan`,
+    'aria-label': `Remove ${guest.name} from the plan`,
+    onclick: () => onRemove(guest),
+  }, '✕');
+  const chip = el('span', {
+    className: `invite-chip invite-${guest.chip.state}`,
+    'data-state': guest.chip.state,
+  }, guest.chip.label);
   return el(
     'li',
-    { className: 'guest-row' },
-    el('span', { className: 'guest-name' }, guest.name),
-    guest.dish ? el('span', { className: 'guest-dish' }, `— ${guest.dish}`) : null,
-    invited,
+    { className: 'guest-row plan-guest-row', dataset: { guestId: guest.id } },
+    el('div', { className: 'plan-guest-main' },
+      el('span', { className: 'guest-name' }, guest.name),
+      guest.emailMasked
+        ? el('span', { className: 'guest-email plan-email-masked' }, guest.emailMasked)
+        : null,
+      chip),
+    el('div', { className: 'plan-guest-controls' }, dishInput, setDish, removeBtn),
   );
 }
 
-export function createPlanningBook({ store, panels }) {
+export function createPlanningBook({ store, panels, actions }) {
   const frame = createBookFrame({ panelId: 'planning', onClose: () => panels.close() });
 
-  // ---- left page: guest list ------------------------------------------------
+  // ---- left page: guest list + add-guest form --------------------------------
   const guestCount = el('span', { className: 'page-count' }, '—');
-  const guestList = el('ul', { className: 'guest-list', 'aria-label': 'Guest list' });
+  const deliveryBadge = el(
+    'span',
+    { className: 'delivery-badge', 'data-delivery': 'mock', hidden: true },
+    'Mock mail — nothing really sent',
+  );
+  const guestList = el('ul', { className: 'guest-list plan-guest-list', 'aria-label': 'Guest list' });
   const guestsEmpty = el('p', { className: 'plan-empty-state', hidden: true });
+
+  const nameInput = el('input', {
+    className: 'plan-input', type: 'text', maxlength: '60',
+    id: 'plan-guest-name', placeholder: 'Aunt Lisa',
+    'aria-label': 'Guest name',
+  });
+  const emailInput = el('input', {
+    className: 'plan-input', type: 'text', maxlength: '120',
+    id: 'plan-guest-email', placeholder: 'lisa@example.com (optional)',
+    'aria-label': 'Guest email, optional',
+  });
+  const dishInput = el('input', {
+    className: 'plan-input', type: 'text', maxlength: '60',
+    id: 'plan-guest-dish', placeholder: 'pecan pie (optional)',
+    'aria-label': 'Dish they bring, optional',
+  });
+  const addBtn = el('button', {
+    className: 'pixel-btn pixel-btn-gold plan-add-btn', type: 'button',
+  }, 'Add a guest');
+  const planError = el('p', { className: 'plan-error', role: 'alert', hidden: true });
+
+  async function submitAddGuest() {
+    const name = nameInput.value;
+    const email = emailInput.value.trim();
+    const dish = dishInput.value.trim();
+    showError(null);
+    addBtn.disabled = true;
+    try {
+      const result = await actions.plan.addGuest({ name, email: email || null, dish: dish || null });
+      if (result.ok) {
+        nameInput.value = '';
+        emailInput.value = '';
+        dishInput.value = '';
+      } else {
+        showError(result.error);
+      }
+    } finally {
+      addBtn.disabled = false;
+      refresh();
+    }
+  }
+  addBtn.addEventListener('click', () => submitAddGuest());
+  for (const input of [nameInput, emailInput, dishInput]) {
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitAddGuest();
+    });
+  }
+
+  function showError(message) {
+    setText(planError, message || '');
+    planError.hidden = !message;
+  }
+
+  async function assignDish(guest, dish) {
+    showError(null);
+    const result = await actions.plan.assignDish(guest.id, dish);
+    if (!result.ok) showError(result.error);
+    refresh();
+  }
+
+  async function removeGuest(guest) {
+    showError(null);
+    const result = await actions.plan.removeGuest(guest.id);
+    if (!result.ok) showError(result.error);
+    refresh();
+  }
 
   frame.left.scroll.append(
     el(
@@ -37,13 +139,23 @@ export function createPlanningBook({ store, panels }) {
       el('div', { className: 'page-title-row' },
         el('h3', { className: 'page-title' }, 'Guest List'),
         guestCount),
+      deliveryBadge,
       guestList,
       guestsEmpty,
-      el('p', { className: 'page-note' }, 'When the planning tools land, this page keeps the seats and the dishes straight.'),
+      el('div', { className: 'plan-form', 'aria-label': 'Add a guest' },
+        el('label', { className: 'input-label', for: 'plan-guest-name' }, 'Name'),
+        nameInput,
+        el('label', { className: 'input-label', for: 'plan-guest-email' }, 'Email (optional)'),
+        emailInput,
+        el('label', { className: 'input-label', for: 'plan-guest-dish' }, 'Dish (optional)'),
+        dishInput,
+        planError,
+        addBtn),
     ),
   );
 
-  // ---- right page: family + what works today ---------------------------------
+  // ---- right page: invitations + family + what works today --------------------
+  const inviteSection = el('div', { className: 'plan-invites' });
   const familyList = el('ul', { className: 'guest-list family-list', 'aria-label': 'Family members on other Sprites' });
   const familyEmpty = el('p', { className: 'plan-empty-state', hidden: true });
 
@@ -68,31 +180,132 @@ export function createPlanningBook({ store, panels }) {
     el(
       'div',
       { className: 'page-inner page-inner-stack' },
+      el('h3', { className: 'page-title' }, 'Invitations'),
+      inviteSection,
       el('h3', { className: 'page-title' }, 'The Family (other Sprites)'),
       familyList,
       familyEmpty,
       el('div', { className: 'plan-today' },
         el('h3', { className: 'page-title' }, 'What Gus Can Do Today'),
         el('ul', { className: 'plan-today-list' },
-          el('li', {}, 'Talk the dinner through, across the table (chat).'),
+          el('li', {}, 'Keep the guests and dishes straight (this book).'),
+          el('li', {}, 'Send the invites exactly once, even across a rollback.'),
           el('li', {}, 'Remember every lesson, even across a rollback (his notebook).')),
         openChat,
         openMemory),
     ),
   );
 
+  // -- the invitations area: confirm -> send -> per-guest results ----------------
+  let inviteStep = 'idle'; // idle | confirm | sending | results
+  let inviteResults = [];
+
+  function renderInvites(view) {
+    // Cache-guarded like the guest list: a mid-confirm poll must not swap
+    // the buttons out from under the user's click.
+    const key = JSON.stringify([inviteStep, view.hasState, view.guestCount,
+      view.isMockDelivery, inviteResults]);
+    if (inviteSection.dataset.key === key) return;
+    inviteSection.dataset.key = key;
+    inviteSection.replaceChildren();
+    if (!view.hasState) {
+      inviteSection.append(el('p', { className: 'list-empty' }, 'Still reaching the Sprite…'));
+      return;
+    }
+    if (!view.guestCount) {
+      inviteSection.append(el(
+        'p',
+        { className: 'list-empty' },
+        'Add a guest with an email address first; then the invites can go out.'));
+      return;
+    }
+
+    const describe = el('p', { className: 'page-note' },
+      view.isMockDelivery
+        ? 'One invite per guest with an email, through the durable ledger: never twice, even after a rewind.'
+        : 'REAL EMAIL is enabled: one invite per allowed guest, never twice.');
+    inviteSection.append(describe);
+
+    if (inviteStep === 'confirm') {
+      const confirmBtn = el('button', {
+        className: 'pixel-btn pixel-btn-gold plan-invite-btn',
+        type: 'button',
+      }, view.isMockDelivery ? 'Yes — send the (mock) invites' : 'Yes — send the real invites');
+      const cancelBtn = el('button', {
+        className: 'pixel-btn pixel-btn-parchment plan-invite-btn',
+        type: 'button',
+      }, 'Never mind');
+      confirmBtn.addEventListener('click', () => doSend());
+      cancelBtn.addEventListener('click', () => { inviteStep = 'idle'; renderInvites(view); });
+      inviteSection.append(
+        el('p', { className: 'invite-confirm-note' }, 'Send the invitations now?'),
+        el('div', { className: 'invite-confirm-row' }, confirmBtn, cancelBtn));
+      return;
+    }
+
+    if (inviteStep === 'sending') {
+      inviteSection.append(el('p', { className: 'list-empty' }, 'Sealing the envelopes…'));
+      return;
+    }
+
+    const sendBtn = el('button', {
+      className: 'pixel-btn pixel-btn-gold plan-invite-btn',
+      type: 'button',
+    }, 'Send invitations');
+    sendBtn.addEventListener('click', () => { inviteStep = 'confirm'; renderInvites(view); });
+    inviteSection.append(sendBtn);
+
+    if (inviteStep === 'results' && inviteResults.length) {
+      const list = el('ul', { className: 'invite-results', 'aria-label': 'Invitation results' });
+      for (const line of inviteResults) list.append(el('li', { className: 'invite-result' }, line));
+      inviteSection.append(el('p', { className: 'page-note' }, 'The ledger remembers every send:'), list);
+    }
+  }
+
+  async function doSend() {
+    inviteStep = 'sending';
+    renderInvites(planningView(store.getState()));
+    const result = await actions.plan.sendInvites();
+    inviteResults = Array.isArray(result.results)
+      ? result.results.map((r) => inviteResultLine(r))
+      : [];
+    if (!result.ok) {
+      inviteResults = [result.error || 'The invites could not go out.'];
+    }
+    inviteStep = 'results';
+    refresh();
+  }
+
   function refresh() {
     const view = planningView(store.getState());
     setText(guestCount, view.hasState ? `${view.guestCount} at the table` : '—');
 
-    guestList.replaceChildren();
-    if (view.guestRows.length) {
-      for (const row of view.guestRows) guestList.append(guestRow(row));
-      guestsEmpty.hidden = true;
-    } else {
-      guestsEmpty.hidden = false;
+    // the mock-mail badge: honest about exactly what "send" means here
+    deliveryBadge.hidden = !view.hasState || !view.isMockDelivery;
+    deliveryBadge.dataset.delivery = view.delivery;
+    setText(deliveryBadge, 'Mock mail — nothing really sent');
+
+    // Cache-guarded: a poll fires every ~1.5s while the book is open, and
+    // rebuilding the rows would eat whatever the user is typing into the
+    // per-guest dish inputs. Rebuild only when the plan data really changed.
+    const planKey = JSON.stringify(view.guestRows);
+    if (guestList.dataset.key !== planKey) {
+      guestList.dataset.key = planKey;
+      guestList.replaceChildren();
+      if (view.guestRows.length) {
+        for (const row of view.guestRows) {
+          guestList.append(guestRow(row, { onAssignDish: assignDish, onRemove: removeGuest }));
+        }
+        guestsEmpty.hidden = true;
+      } else {
+        guestsEmpty.hidden = false;
+      }
+      setText(guestsEmpty, view.hasState
+        ? view.guestsEmptyText
+        : 'Still reaching the Sprite for the plan…');
     }
-    setText(guestsEmpty, view.guestsEmptyText);
+
+    renderInvites(view);
 
     familyList.replaceChildren();
     if (view.familyCount) {

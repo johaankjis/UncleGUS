@@ -128,7 +128,12 @@ export function startApp(doc = document) {
     try {
       const data = await api.getHistory();
       const messages = Array.isArray(data?.messages) ? data.messages : [];
-      setHistory(messages.map((m, i) => normalizeChatMessage(m, i)));
+      setHistory(messages.map((m, i) => ({
+        ...normalizeChatMessage(m, i),
+        // M3B: permanent markers, kept separate from this session's `lost`
+        recovered: Boolean(m.recovered),
+        restore_id: typeof m.restore_id === 'string' ? m.restore_id : null,
+      })));
     } catch {
       setHistory([]);
     }
@@ -194,6 +199,55 @@ export function startApp(doc = document) {
     recordInput({ triggerImmediatePoll: true });
   }
 
+  // ---- M3B: planning actions (both adapters) ---------------------------------
+  // Each returns {ok:true, plan|results} or {ok:false, error}, then polls
+  // state so the books and the room reflect the change immediately.
+
+  function planErrorMessage(err) {
+    if (err && err.body && typeof err.body === 'object') {
+      return formatApiErrorDetail(err.body, err.message || 'Request failed');
+    }
+    return (err && err.message) || 'Uncle Gus could not reach the table.';
+  }
+
+  async function runPlanAction(work) {
+    recordInput();
+    try {
+      const data = await work();
+      await pollStateOnce();
+      return { ok: true, ...data };
+    } catch (err) {
+      return { ok: false, error: planErrorMessage(err) };
+    }
+  }
+
+  const plan = {
+    addGuest({ name, email, dish } = {}) {
+      return runPlanAction(async () => {
+        const planView = await api.addGuest({ name, email, dish });
+        return { plan: planView };
+      });
+    },
+    assignDish(guestId, dish) {
+      return runPlanAction(async () => {
+        const planView = await api.assignDish(guestId, dish);
+        return { plan: planView };
+      });
+    },
+    removeGuest(guestId) {
+      return runPlanAction(async () => {
+        const planView = await api.removeGuest(guestId);
+        return { plan: planView };
+      });
+    },
+    sendInvites() {
+      return runPlanAction(async () => {
+        const result = await api.sendInvites();
+        return { delivery: result.delivery, results: result.results };
+      });
+    },
+  };
+
   const mock = api.isMock
     ? {
         moods: MOODS,
@@ -219,7 +273,7 @@ export function startApp(doc = document) {
       }
     : null;
 
-  const actions = { sendChat, wake, recordInput: () => recordInput(), mock };
+  const actions = { sendChat, wake, recordInput: () => recordInput(), plan, mock };
 
   const sceneRoot = doc.getElementById('scene-root');
   const panelRoot = doc.getElementById('panel-root');

@@ -116,6 +116,48 @@ function round2(num) {
   return Math.round(Math.max(0, Math.min(1, num)) * 100) / 100;
 }
 
+// ---- M3B: the mock plan, invite ledger and outbox -----------------------------
+// Mirrors the backend rules (gus/plan.py, gus/invites.py) so the ?mock=1 demo
+// exercises the real flow offline: slugs, the 30-guest cap, masked emails and
+// the ledger that survives triggerRollback() without sending twice.
+
+const MOCK_EVENT_YEAR = 2026;
+const GUEST_CAP = 30;
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+function slugifyName(name) {
+  let slug = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  slug = slug.slice(0, 40).replace(/-+$/g, '');
+  return slug || 'guest';
+}
+
+function maskEmail(email) {
+  if (!email || !email.includes('@')) return null;
+  const [user, domain] = email.split('@');
+  return `${user.slice(0, 1)}***@${domain}`;
+}
+
+function validationError(detail) {
+  const err = new Error('Unprocessable Entity');
+  err.status = 422;
+  err.body = { detail };
+  return err;
+}
+
+function notFoundError(detail) {
+  const err = new Error('Not Found');
+  err.status = 404;
+  err.body = { detail };
+  return err;
+}
+
+function fullError(detail) {
+  const err = new Error('Conflict');
+  err.status = 409;
+  err.body = { detail };
+  return err;
+}
+
 /**
  * Create a stateful mock adapter instance that implements:
  * - getState() -> GET /api/state shape
@@ -184,6 +226,61 @@ export function createMockAdapter({
   // Stamped once per triggerRollback(), like gus/memory.py reconcile(): a fresh value on
   // every poll would look like a new rollback each time and restart the VHS rewind forever.
   let customDetectedAtIso = null;
+
+  // ---- M3B: in-memory plan + invite ledger + outbox + rollback history -------
+  // The ledger and plan live in this closure ("external memory"), so
+  // triggerRollback() (the simulated disk rewind) keeps both: a second
+  // sendInvites() returns already_done and the outbox never grows twice.
+  const planDoc = { guests: [], updated_at: toIsoSeconds(nowFn()) };
+  const inviteLedger = new Map(); // `invite:<id>:<year>` -> {status, at}
+  const mockOutbox = []; // {to_masked, subject, at, message_id}
+  const rollbackHistory = []; // restore records, oldest first
+
+  function uniqueGuestId(name) {
+    const base = slugifyName(name);
+    const ids = new Set(planDoc.guests.map((g) => g.id));
+    if (!ids.has(base)) return base;
+    let n = 2;
+    for (;;) {
+      const suffix = `-${n}`;
+      const candidate = `${base.slice(0, 40 - suffix.length)}${suffix}`;
+      if (!ids.has(candidate)) return candidate;
+      n += 1;
+    }
+  }
+
+  function inviteKey(guestId) {
+    return `invite:${guestId}:${MOCK_EVENT_YEAR}`;
+  }
+
+  function planView() {
+    return {
+      guests: planDoc.guests.map((g) => ({
+        id: g.id,
+        name: g.name,
+        email: maskEmail(g.email),
+        dish: g.dish || null,
+        invite: inviteLedger.get(inviteKey(g.id)) || null,
+      })),
+      updated_at: planDoc.updated_at,
+      delivery: 'mock',
+      event_year: MOCK_EVENT_YEAR,
+    };
+  }
+
+  function findGuest(ref) {
+    const needle = String(ref || '').trim().toLowerCase();
+    return (
+      planDoc.guests.find((g) => g.id === needle) ||
+      planDoc.guests.find((g) => g.name.trim().toLowerCase() === needle) ||
+      null
+    );
+  }
+
+  function mutatePlanDoc() {
+    planDoc.updated_at = toIsoSeconds(nowFn());
+    customSeqBoost += 1; // the journal line the backend would write
+  }
 
   function buildStateSnapshot() {
     const now = nowFn();
@@ -254,7 +351,8 @@ export function createMockAdapter({
         restore_id: restoreId,
         diverged: false,
       },
-      plan: { guests: [] },
+      plan: planView(),
+      rollback_history: rollbackHistory.map((r) => ({ ...r, lost_kinds: [...r.lost_kinds] })),
       lessons: activeLessons,
       degraded: false,
       memory: {
@@ -355,6 +453,115 @@ export function createMockAdapter({
       return { ok: true };
     },
 
+    // ---- M3B: plan, invites, actions (mirroring the HTTP adapter) -----------
+
+    async getPlan() {
+      return planView();
+    },
+
+    async addGuest({ name, email = null, dish = null } = {}) {
+      if (!name || typeof name !== 'string') {
+        throw validationError('Field "name" is required and must be a string.');
+      }
+      const trimmedName = name.trim();
+      if (trimmedName.length < 1 || trimmedName.length > 60) {
+        throw validationError('name must be 1-60 characters after trimming.');
+      }
+      let trimmedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      if (trimmedEmail && !EMAIL_RE.test(trimmedEmail)) {
+        throw validationError(`email ${trimmedEmail} is not a valid address`);
+      }
+      let trimmedDish = typeof dish === 'string' ? dish.trim() : '';
+      if (trimmedDish.length > 60) {
+        throw validationError('dish must be at most 60 characters');
+      }
+      if (planDoc.guests.length >= GUEST_CAP) {
+        throw fullError(`the table is full: at most ${GUEST_CAP} guests`);
+      }
+      const guest = {
+        id: uniqueGuestId(trimmedName),
+        name: trimmedName,
+        email: trimmedEmail || null,
+        dish: trimmedDish || null,
+        added_at: toIsoSeconds(nowFn()),
+      };
+      planDoc.guests.push(guest);
+      mutatePlanDoc();
+      return planView();
+    },
+
+    async assignDish(guestId, dish) {
+      const guest = findGuest(guestId);
+      if (!guest) throw notFoundError(`no guest ${guestId} at the table`);
+      let trimmedDish = typeof dish === 'string' ? dish.trim() : '';
+      if (trimmedDish.length > 60) {
+        throw validationError('dish must be at most 60 characters');
+      }
+      guest.dish = trimmedDish || null;
+      mutatePlanDoc();
+      return planView();
+    },
+
+    async removeGuest(guestId) {
+      const guest = findGuest(guestId);
+      if (!guest) throw notFoundError(`no guest ${guestId} at the table`);
+      planDoc.guests = planDoc.guests.filter((g) => g !== guest);
+      mutatePlanDoc();
+      return planView(); // the invite ledger is never deleted
+    },
+
+    async sendInvites() {
+      const results = [];
+      for (const guest of planDoc.guests) {
+        if (!guest.email) {
+          results.push({ guest_id: guest.id, name: guest.name, status: 'skipped',
+            detail: 'no email address on the plan' });
+          continue;
+        }
+        const key = inviteKey(guest.id);
+        const done = inviteLedger.get(key);
+        if (done && done.status === 'done') {
+          results.push({ guest_id: guest.id, name: guest.name,
+            status: 'already_done', at: done.at });
+          continue;
+        }
+        const at = toIsoSeconds(nowFn());
+        const randomId = (globalThis.crypto && globalThis.crypto.randomUUID)
+          ? globalThis.crypto.randomUUID()
+          : Math.random().toString(36).slice(2);
+        const message_id = `mock-${randomId}`;
+        mockOutbox.push({
+          to_masked: maskEmail(guest.email),
+          subject: `Uncle Gus invites you to Thanksgiving ${MOCK_EVENT_YEAR}`,
+          at,
+          message_id,
+        });
+        inviteLedger.set(key, { status: 'done', at,
+          guest_id: guest.id, name: guest.name, message_id });
+        customSeqBoost += 1; // the journal's action_done line
+        results.push({ guest_id: guest.id, name: guest.name, status: 'sent', at });
+      }
+      return { delivery: 'mock', results };
+    },
+
+    async getActions() {
+      const actions = [];
+      for (const [key, rec] of inviteLedger) {
+        actions.push({
+          key,
+          status: rec.status,
+          attempt: 1,
+          started_at: rec.at,
+          done_at: rec.status === 'done' ? rec.at : undefined,
+          result: rec.status === 'done'
+            ? { delivery: 'mock', message_id: rec.message_id } : undefined,
+          meta: { guest_id: rec.guest_id, name: rec.name },
+        });
+      }
+      actions.sort((a, b) => String(a.started_at).localeCompare(String(b.started_at)));
+      return { actions };
+    },
+
     setMood(targetMood) {
       if (targetMood === 'AUTO') {
         pinnedMood = null;
@@ -426,6 +633,26 @@ export function createMockAdapter({
       pinnedMood = 'SHOOK';
       moodIndex = MOODS.indexOf('SHOOK');
       currentSpeech = pickNextReply('SHOOK');
+      // M3B: the rewind erases the local disk only. The external ledger,
+      // plan and memory survive, so:
+      //  - one permanent rollback-history record appears, and
+      //  - the chat so far is marked recovered (erased locally, remembered
+      //    externally) with this restore's id.
+      const restoreId = `mock-restore-${customRollbackCount}`;
+      const seqNow = 41 + customSeqBoost;
+      rollbackHistory.push({
+        restore_id: restoreId,
+        detected_at: customDetectedAtIso,
+        from_seq: 42,
+        to_seq: seqNow,
+        lost_count: seqNow - 42 + 1,
+        lost_kinds: ['chat', 'action_done'],
+        diverged: false,
+      });
+      for (const m of messages) {
+        m.recovered = true;
+        m.restore_id = restoreId;
+      }
       return getCurrentMood();
     },
   };

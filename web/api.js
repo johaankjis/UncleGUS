@@ -116,6 +116,43 @@ export function createHttpAdapter({
     async getHealth() {
       return requestJson('api/health', { method: 'GET' });
     },
+
+    // ---- M3B: planning, invites and the action ledger -----------------------
+
+    async getPlan() {
+      return requestJson('api/plan', { method: 'GET' });
+    },
+
+    async addGuest({ name, email = null, dish = null } = {}) {
+      return requestJson('api/plan/guests', {
+        method: 'POST',
+        body: JSON.stringify({ name, email, dish }),
+      });
+    },
+
+    async assignDish(guestId, dish) {
+      return requestJson('api/plan/dishes', {
+        method: 'POST',
+        body: JSON.stringify({ guest_id: guestId, dish }),
+      });
+    },
+
+    async removeGuest(guestId) {
+      return requestJson(`api/plan/guests/${encodeURIComponent(guestId)}`, {
+        method: 'DELETE',
+      });
+    },
+
+    async sendInvites() {
+      return requestJson('api/invites/send', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+    },
+
+    async getActions() {
+      return requestJson('api/actions', { method: 'GET' });
+    },
   };
 }
 

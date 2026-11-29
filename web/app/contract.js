@@ -11,7 +11,7 @@
 // Do not change names or semantics in this file without the manager. Adding a new
 // optional field is allowed only through the manager.
 
-export const CONTRACT_VERSION = 'm4b-1';
+export const CONTRACT_VERSION = 'm4b-2';
 
 /** Book overlays. Exactly one may be open at a time. */
 export const PANEL_IDS = Object.freeze(['chat', 'memory', 'body', 'clock', 'planning']);
@@ -198,10 +198,23 @@ export function createAppStore({ mapViewModel = null } = {}) {
  *       removed and { ok:false, error, text } returns the text so the panel can restore it.
  *   wake()            -> user asked to wake a DROWSY Gus (polls immediately)
  *   recordInput()     -> any user interaction (idle timer); main.js already listens globally
+ *   plan (M3B, m4b-2) -> the Thanksgiving planning actions; every call polls state after:
+ *       addGuest({name, email?, dish?}) -> { ok:true, plan } | { ok:false, error }
+ *           422 validation / 409 full table / 503 degraded come back as { ok:false, error }.
+ *       assignDish(guestId, dish)        -> { ok:true, plan } | { ok:false, error }
+ *       removeGuest(guestId)             -> { ok:true, plan } | { ok:false, error }
+ *       sendInvites()                    -> { ok:true, delivery, results } | { ok:false, error }
+ *           results: [{guest_id, name, status: sent|already_done|needs_human|failed|
+ *           skipped|unavailable, at?, detail?}] -- already_done means the durable
+ *           ledger remembers the original send: never a second mail, even after a
+ *           rollback. `plan` is the /api/state.plan view: guests with masked emails
+ *           and an `invite` chip ({status: done|started|failed, at} | null).
  *   mock              -> null in live mode; in ?mock=1:
  *       { moods: MOODS, setMood(mood|'AUTO'), cycleStomach(), recallMemory(), triggerRollback() }
  *       Each call updates the mock and polls immediately; recallMemory/triggerRollback also
  *       emit store fx events. Keyboard shortcuts 0-6 / P / M / R are handled in main.js.
+ *       triggerRollback() keeps the mock plan and invite ledger (they live in
+ *       "external memory"), so a second sendInvites() returns already_done.
  */
 export const ACTIONS_DOC = 'see comment above';
 

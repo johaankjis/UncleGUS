@@ -10,6 +10,7 @@
 
 import { el, setText, fillListCached } from './pixel.js';
 import { createBookFrame } from './frame.js';
+import { restoreCardLines } from './helpers.js';
 
 function ledgerRow(term, value, valueClass = 'ledger-value') {
   return el(
@@ -46,7 +47,11 @@ export function createMemoryBook({ store, panels }) {
     ),
   );
 
-  // ---- right page: rollbacks & lessons ------------------------------------
+  // ---- right page: rollback history, this wake's rewind & lessons -----------
+  // The permanent "Rollback History" lists every stored restore forever
+  // (state.rollback_history); the card below it stays driven by `rollback`,
+  // which only means "a NEW rollback detected by this process".
+  const historySection = el('div', { className: 'restore-history-section' });
   const rollbackCard = el('div', { className: 'card card-rollback' });
   const lessonsList = el('ul', { className: 'lessons-list', 'aria-label': 'Lessons Gus remembers' });
   // M4B review F1: the right page must actually hold the rewind history and lessons.
@@ -54,22 +59,47 @@ export function createMemoryBook({ store, panels }) {
     el(
       'div',
       { className: 'page-inner page-inner-stack' },
+      historySection,
       rollbackCard,
       el('h3', { className: 'page-title' }, 'Lessons'),
       lessonsList,
     ),
   );
 
+  function renderRestoreHistory(raw) {
+    const records = raw && Array.isArray(raw.rollback_history) ? raw.rollback_history : [];
+    if (historySection.dataset.key === JSON.stringify(records)) return;
+    historySection.dataset.key = JSON.stringify(records);
+    historySection.replaceChildren();
+    historySection.append(el('h3', { className: 'page-title' }, 'Rollback History'));
+    if (!raw) {
+      historySection.append(el('p', { className: 'list-empty' }, 'Still reaching the Sprite…'));
+      return;
+    }
+    if (!records.length) {
+      historySection.append(el(
+        'p',
+        { className: 'list-empty' },
+        'No restores on record. The evening is intact.'));
+      return;
+    }
+    for (const rec of records) {
+      const list = el('ul', { className: 'restore-record', 'aria-label': 'One stored restore' });
+      fillListCached(list, restoreCardLines(rec), {});
+      historySection.append(list);
+    }
+  }
+
   function renderRollback(vm, raw) {
     rollbackCard.replaceChildren();
-    rollbackCard.append(el('h3', { className: 'page-title' }, 'Rewind History'));
+    rollbackCard.append(el('h3', { className: 'page-title' }, 'Newest Rewind'));
     const detected = Boolean(vm && vm.rollback && vm.rollback.detected);
     if (!vm) {
       rollbackCard.append(el('p', { className: 'list-empty' }, 'Still reaching the Sprite…'));
       return;
     }
     if (!detected) {
-      rollbackCard.append(el('p', { className: 'list-empty' }, 'No rollbacks since he woke up. The evening is intact.'));
+      rollbackCard.append(el('p', { className: 'list-empty' }, 'No new rollback since he woke up. The evening is intact.'));
       return;
     }
     const when = vm.rollback.detectedAtText;
@@ -96,6 +126,7 @@ export function createMemoryBook({ store, panels }) {
   function refresh() {
     const vm = store.getViewModel();
     const raw = store.getState();
+    renderRestoreHistory(raw);
     const mem = vm ? vm.memory : null;
     if (mem) {
       setText(badge, mem.badgeText);

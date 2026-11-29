@@ -82,6 +82,7 @@ export function messageClasses(msg) {
   const classes = ['chat-row', `role-${role}`];
   if (msg && msg.pending) classes.push('is-pending');
   if (msg && msg.lost) classes.push('is-lost');
+  if (msg && msg.recovered) classes.push('is-recovered');
   return classes;
 }
 
@@ -115,6 +116,79 @@ export function toneLine(tone) {
     warning: 'Raised eyebrow territory. He’s noticed.',
     critical: 'Somebody check on him. Really.',
   }[tone] || 'Holding steady.';
+}
+
+/** Invite status chip for one guest (M3B): label + chip state. */
+export function inviteChip(invite) {
+  if (!invite || typeof invite !== 'object') {
+    return { state: 'none', label: 'not invited yet' };
+  }
+  const at = typeof invite.at === 'string' ? invite.at : null;
+  switch (invite.status) {
+    case 'done':
+      return at
+        ? { state: 'done', label: `sent ${formatIsoTime(at)}` }
+        : { state: 'done', label: 'sent' };
+    case 'started':
+      return { state: 'human', label: 'needs a human' };
+    case 'failed':
+      return { state: 'failed', label: 'failed' };
+    default:
+      return { state: 'none', label: 'not invited yet' };
+  }
+}
+
+/** One honest line for a POST /api/invites/send result row (M3B). */
+export function inviteResultLine(result) {
+  const r = result && typeof result === 'object' ? result : {};
+  const name = typeof r.name === 'string' && r.name ? r.name : (r.guest_id || 'guest');
+  switch (r.status) {
+    case 'sent':
+      return r.at
+        ? `${name}: invite sent (${formatIsoTime(r.at)})`
+        : `${name}: invite sent`;
+    case 'already_done':
+      return r.at
+        ? `${name}: already sent earlier (${formatIsoTime(r.at)}) — no second mail`
+        : `${name}: already sent earlier — no second mail`;
+    case 'needs_human':
+      return `${name}: needs a human — an earlier attempt never finished`;
+    case 'failed':
+      return `${name}: failed${r.detail ? ` (${r.detail})` : ''}`;
+    case 'skipped':
+      return `${name}: skipped — no email address`;
+    case 'unavailable':
+      return `${name}: not sent — external memory unreachable`;
+    default:
+      return `${name}: ${r.status || 'unknown'}`;
+  }
+}
+
+/** Lines describing one stored restore record (M3B memory book, permanent). */
+export function restoreCardLines(rec) {
+  const r = rec && typeof rec === 'object' ? rec : {};
+  const lines = [];
+  const detected = formatIsoTime(r.detected_at);
+  lines.push(detected !== '—' ? `Rewound at ${detected}` : 'A rewind was detected.');
+  const from = Number(r.from_seq);
+  const to = Number(r.to_seq);
+  if (Number.isFinite(from) && Number.isFinite(to)) {
+    const count = Number.isFinite(Number(r.lost_count)) ? Number(r.lost_count) : to - from + 1;
+    lines.push(`Erased events ${from}–${to} (${count} event${count === 1 ? '' : 's'}).`);
+  }
+  const kinds = Array.isArray(r.lost_kinds) ? r.lost_kinds.filter((k) => typeof k === 'string') : [];
+  if (kinds.length) {
+    const counts = {};
+    for (const k of kinds) counts[k] = (counts[k] || 0) + 1;
+    const parts = Object.entries(counts).map(
+      ([k, n]) => `${n} ${k.replace(/_/g, ' ')}${n === 1 ? '' : 's'}`);
+    lines.push(`What was lost: ${parts.join(', ')}.`);
+  } else {
+    lines.push('Nothing he cared about was named.');
+  }
+  if (typeof r.restore_id === 'string' && r.restore_id) lines.push(`Restore: ${r.restore_id}`);
+  if (r.diverged) lines.push('The timelines forked before the rewind.');
+  return lines;
 }
 
 /** True when the user is (close enough) at the bottom of a scrolled list. */
@@ -158,26 +232,35 @@ export function clockView(raw, vm, connection) {
 }
 
 /**
- * Derived view for the planning book. Renders `plan.guests` and `family`
- * EXACTLY as the API returns them; both are empty arrays today, so the
- * honest empty states come from here.
+ * Derived view for the planning book. Renders `plan.guests` EXACTLY as the
+ * API returns them (M3B: real guests, masked emails, invite chips from the
+ * durable ledger). Missing values become '—' or honest empty-state strings;
+ * nothing is invented.
  */
 export function planningView(raw) {
   const plan = raw && typeof raw === 'object' && raw.plan && typeof raw.plan === 'object' ? raw.plan : {};
   const guests = Array.isArray(plan.guests) ? plan.guests.filter((g) => g && typeof g === 'object') : [];
   const family = raw && Array.isArray(raw.family) ? raw.family.filter((f) => f && typeof f === 'object') : [];
+  const delivery = plan.delivery === 'resend' ? 'resend' : 'mock';
   return {
     hasState: Boolean(raw),
     guests,
     guestRows: guests.map((g) => ({
+      id: typeof g.id === 'string' ? g.id : '',
       name: typeof g.name === 'string' ? g.name : 'Guest',
       dish: typeof g.dish === 'string' ? g.dish : '',
-      invited: Boolean(g.invited),
+      emailMasked: typeof g.email === 'string' ? g.email : null,
+      invite: g.invite && typeof g.invite === 'object' ? g.invite : null,
+      chip: inviteChip(g.invite),
     })),
+    delivery,
+    isMockDelivery: delivery !== 'resend',
+    eventYear: Number.isFinite(Number(plan.event_year)) ? Number(plan.event_year) : 2026,
+    updated_at: typeof plan.updated_at === 'string' ? plan.updated_at : null,
     family,
     guestCount: guests.length,
     familyCount: family.length,
-    guestsEmptyText: 'No guests on the list yet — the planning tools arrive later. The table is set and waiting.',
+    guestsEmptyText: 'No guests on the list yet. Add a name below and Gus will keep the seat warm.',
     familyEmptyText: 'Just Gus at this table for now. The other Sprites are a twinkle in the roadmap.',
   };
 }
