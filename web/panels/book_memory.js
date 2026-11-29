@@ -49,6 +49,16 @@ export function createMemoryBook({ store, panels }) {
   // ---- right page: rollbacks & lessons ------------------------------------
   const rollbackCard = el('div', { className: 'card card-rollback' });
   const lessonsList = el('ul', { className: 'lessons-list', 'aria-label': 'Lessons Gus remembers' });
+  // M4B review F1: the right page must actually hold the rewind history and lessons.
+  frame.right.scroll.append(
+    el(
+      'div',
+      { className: 'page-inner page-inner-stack' },
+      rollbackCard,
+      el('h3', { className: 'page-title' }, 'Lessons'),
+      lessonsList,
+    ),
+  );
 
   function renderRollback(vm, raw) {
     rollbackCard.replaceChildren();

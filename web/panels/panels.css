@@ -695,6 +695,8 @@
   align-items: center;
   gap: 14px;
 }
+/* M4B review F2: the hero gauge must take the row's width (blocks have a 0 flex-basis). */
+.meter-row .meter { flex: 1 1 auto; min-width: 0; }
 
 .vital-pct {
   font-family: var(--font-book);
