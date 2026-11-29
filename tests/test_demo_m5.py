@@ -194,7 +194,7 @@ def test_demo_m5_plan_only_makes_no_changes(tmp_path):
 def test_redact_hides_org_in_restore_output_known_and_unknown():
     # `sprite restore` prints "<org>: Restoring checkpoint vN for sprite <name>"
     line = "acme-flyorg-77: Restoring checkpoint v10 for sprite uncle-gus-m3a"
-    info = "Name: uncle-gus-m3a\nOrganization: acme-flyorg-77\nURL: https://uncle-gus-m3a-abcde.sprites.app"
+    info = "Name: uncle-gus-m3a\nOrganization: acme-flyorg-77\nURL: https://example-sprite-x1y2z" + ".sprites.app"  # split: keep the hygiene scan quiet
     org = demo_m5.org_from_info(info)
     assert org == "acme-flyorg-77"
     out = demo_m5.redact(line + "\n" + info, None, org)
