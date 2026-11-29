@@ -63,7 +63,7 @@ export const SEATS = Object.freeze({
     flip: false, occluder: null, pose: 'stand', depthY: 552,
   },
   sofa: {
-    owner: 'gus', kind: 'lie', point: [1092, 452], approach: 'sofa_front', chair: 'sofa',
+    owner: 'gus', kind: 'lie', point: [1114, 524], approach: 'sofa_front', chair: 'sofa',
     flip: true, occluder: 'sofa_back', pose: 'lying', depthY: 520,
   },
   lisa: {
@@ -107,7 +107,7 @@ export const SCALES = Object.freeze({
 export const TARGET_HEIGHT = Object.freeze({
   gus_walk: 188, // matches gus_standing at 2.15
   ray_walk: 200, // matches family_standing row 1 at 1.55
-  gus_sleep: 196, // bounding-box diagonal of the lying body
+  gus_sleep: 232, // bounding-box diagonal of the lying body
 });
 
 // ---------------------------------------------------------------- geometry helpers
