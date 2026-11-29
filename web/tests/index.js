@@ -9,3 +9,5 @@ import './contract.test.mjs';
 import './panels.test.mjs';
 import './scene.test.mjs';
 import './m3b_planning.test.mjs';
+import './scene_world.test.mjs';
+import './movement.test.mjs';
