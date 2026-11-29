@@ -19,7 +19,7 @@ Placeholders:
 Never `tee` terminal output into the repository; see `docs/REPRODUCE.md` §4.
 
 **The Fly org name must never appear on camera.** Two `sprite` commands print it: `sprite restore` (its first line is `<org>: Restoring checkpoint …`) and `sprite proxy` (`Proxying through <org> sprite …`). This runbook therefore:
-* pipes `sprite restore` through a filter that replaces the org with `<org>`;
+* pipes `sprite restore` through a filter that replaces the org with `<org>`. The filters use `perl` (shipped with macOS and Linux) rather than GNU-only `sed` flags, so they work on either recording machine. In the shot-list table, `\|` is markdown escaping: type a plain `|`;
 * keeps the proxy terminal (**T2**) **off camera**, and filters it as well.
 
 Do not run either command unfiltered while recording. If the name ever shows, cut or blur that segment before publishing.
@@ -42,12 +42,17 @@ Do not run either command unfiltered while recording. If the name ever shows, cu
    | 3 | Ignatius Thorne | `ignatius@example.com` | dinner rolls | Ignatius is gluten-free, so his rolls need their own basket. |
 
    Guests from earlier takes stay in the plan; the send step simply reports them as `already_done`.
-3. **Window layout.** Put **T1** (commands) on camera on the left and the browser on the right, full height. Keep **T2** (proxy) and **T3** (spare) **off camera**: on another desktop, or outside the recorded area. Then start the screen recorder.
-4. **Private proxy (T2).** It must stay private: no public URL ever appears in the video.
+3. **Window layout.** Put **T1** (commands) on camera on the left and the browser on the right, full height. Keep **T2** (proxy) and **T3** (spare) **off camera**: on another desktop, or outside the recorded area. Do not start the recorder yet.
+4. **Inspector gateway (T1, before the recorder starts).** Export the Upstash gateway URL so it is never typed or shown on camera:
    ```bash
-   sprite proxy -s <sprite-name> 8080:8080 2>&1 | sed -u -E 's/through [^ ]+ sprite/through <org> sprite/'
+   export UPSTASH_GATEWAY='<upstash-gateway-url>'   # off camera; clear the screen afterwards (Ctrl+L)
+   ```
+5. **Private proxy (T2).** It must stay private: no public URL ever appears in the video.
+   ```bash
+   sprite proxy -s <sprite-name> 8080:8080 2>&1 | perl -pe 'BEGIN{$|=1} s/through \S+ sprite/through <org> sprite/'
    ```
    Open `http://localhost:8080`. Do one hard reload (Cmd+Shift+R / Ctrl+Shift+R) so the current build loads.
+6. **Now start the screen recorder.** The gateway export (step 4) and the proxy (step 5) are already done off camera.
 
 ## 1. Shot list (take 1 shown; swap in the take's guest and fact)
 
@@ -58,8 +63,8 @@ Do not run either command unfiltered while recording. If the name ever shows, cu
 | 3 | 0:35 | T1: `sprite checkpoint create -s <sprite-name> --comment "recording take 1"` | "A real Fly checkpoint of the whole disk." Point at the `Checkpoint vN created` line and note **vN**. |
 | 4 | 0:50 | — | Chat, exactly: **`Remember this: Bartholomew is lactose intolerant, so the mashed potatoes need oat milk.`** |
 | 5 | 1:00 | — | Chat, exactly: **`Please send the invitations now.`** Planning book: Bartholomew's chip now reads *sent \<time\>*, and earlier guests keep their original *sent* time. "Each invite is claimed once in a ledger that lives in Upstash, not on this disk." |
-| 6 | 1:15 | T1 (filtered, so the org never shows): `sprite restore -s <sprite-name> vN 2>&1 \| sed -u -E 's/^[^ :]+: /<org>: /'` | "Now roll the machine back to before that conversation." Wait for `Restored to checkpoint vN`. |
-| 7 | 1:25 | T1: `until sprite exec -s <sprite-name> --no-stdin -- curl -sf localhost:8080/api/health >/dev/null; do sleep 3; done; echo back` <br> T2 (off camera): **Ctrl+C the old proxy, then run it again:** `sprite proxy -s <sprite-name> 8080:8080 2>&1 \| sed -u -E 's/through [^ ]+ sprite/through <org> sprite/'` | The restore restarts the VM and leaves the old proxy connected to nothing, so it must be restarted. As soon as T1 prints `back` and the new proxy is up, **reload the browser** (Cmd/Ctrl+R). |
+| 6 | 1:15 | T1 (filtered, so the org never shows): `sprite restore -s <sprite-name> vN 2>&1 \| perl -pe 'BEGIN{$\|=1} s/^[^\s:]+: /<org>: /'` | "Now roll the machine back to before that conversation." Wait for `Restored to checkpoint vN`. |
+| 7 | 1:25 | T1: `until sprite exec -s <sprite-name> --no-stdin -- curl -sf localhost:8080/api/health >/dev/null; do sleep 3; done; echo back` <br> T2 (off camera): **Ctrl+C the old proxy, then run it again:** `sprite proxy -s <sprite-name> 8080:8080 2>&1 \| perl -pe 'BEGIN{$\|=1} s/through \S+ sprite/through <org> sprite/'` | The restore restarts the VM and leaves the old proxy connected to nothing, so it must be restarted. As soon as T1 prints `back` and the new proxy is up, **reload the browser** (Cmd/Ctrl+R). |
 | 8 | 1:35 | — | **The rewind plays on load:** the VHS rewind and Gus SHOOK. It replays while the rollback report is still pending, which lasts until the next service restart. **Capture it now, before any restart.** Then open the memory book (click the notebook): the rollback card for this wake and the **Rollback History** entry list what the restore erased. |
 | 9 | 1:55 | — | Chat, exactly: **`Something got erased. What did I tell you about Bartholomew?`** He answers from external memory (the oat-milk fact). In the chat book, the erased exchange carries the **"recovered after rewind"** marker. |
 | 10 | 2:10 | — | Chat, exactly: **`Send the invitations again.`** He refuses to resend (`already_done`). The send result reads *already sent earlier — no second mail*, and Bartholomew's chip keeps the original *sent \<time\>*. "He remembers sending it, so he will not send it twice." |
@@ -87,10 +92,10 @@ Voice-over line for honesty: *"Everything here is real infrastructure: the Fly S
 * **The mock outbox in external memory.** It holds exactly one entry per invited guest; nothing is added by the second send:
   ```bash
   sprite exec -s <sprite-name> --no-stdin -- python3 /home/sprite/soul_inspect.py \
-    --gateway <upstash-gateway-url> --soul <demo-soul> --home /home/sprite/.gus-demo \
+    --gateway "$UPSTASH_GATEWAY" --soul <demo-soul> --home /home/sprite/.gus-demo \
     | python3 -c 'import json,sys;e=json.load(sys.stdin)["external"];m=e["docs"]["outbox"]["messages"];print(len(m),[x["to_masked"] for x in m])'
   ```
-  Keep the inspector's `--gateway` argument off camera, or type it from an environment variable.
+  `$UPSTASH_GATEWAY` was exported off camera in §0. Never paste the real URL into an on-camera command.
 
 ## 3. Optional: the restart check (after the rewind is captured)
 
