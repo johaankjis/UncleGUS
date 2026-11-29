@@ -261,6 +261,9 @@ class GusState:
         if history:  # the brain knows its restore count + the latest one
             context["restore_count"] = len(history)
             context["last_restore_at"] = history[-1].get("detected_at")
+        recovered = self.memory.recovered_memories()
+        if recovered:  # bounded; separate from the recent-chat window
+            context["recovered"] = recovered
         return context
 
     # -- plan + invites (M3B) -----------------------------------------------------

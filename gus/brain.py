@@ -181,6 +181,9 @@ class Brain:
                 f"{memory.get('last_restore_at') or 'an unknown moment'}. "
                 f"Those evenings are memories now, not gaps."
             )
+        recovered_block = format_recovered(memory.get("recovered"))
+        if recovered_block:
+            blocks.append(recovered_block)
         lost = [str(x) for x in memory.get("lost") or []][:20]
         if mood == "SHOOK" and lost:
             blocks.append("ROLLBACK: these were erased from your disk, but you remember them:\n"
@@ -343,6 +346,41 @@ class Brain:
         if not isinstance(data, dict):
             raise ValueError("unexpected chat response payload")
         return data
+
+
+RECOVERED_PROMPT_MAX_ITEMS = 6
+
+
+def format_recovered(items: Any) -> str | None:
+    """The RECOVERED MEMORIES prompt block: conversations a rollback erased from
+    the disk, read back verbatim from external memory. Bounded; never invents.
+    Returns None when there is nothing to say."""
+    if not isinstance(items, list) or not items:
+        return None
+    lines = []
+    missing = 0
+    for it in items[:RECOVERED_PROMPT_MAX_ITEMS]:
+        if not isinstance(it, dict):
+            continue
+        when = it.get("detected_at") or "an unknown moment"
+        if it.get("kind") == "chat":
+            lines.append(f'  - event {it.get("seq")} (rewound, noticed {when}): the user said '
+                         f'"{it.get("user", "")}" and you replied "{it.get("reply", "")}"')
+        elif it.get("kind") == "missing":
+            missing += 1
+        else:
+            lines.append(f'  - event {it.get("seq")} (rewound, noticed {when}): {it.get("label", it.get("kind"))}')
+    if not lines and not missing:
+        return None
+    text = ("RECOVERED MEMORIES: these happened, then a checkpoint restore erased them from your "
+            "disk; your external memory kept them. Describe them faithfully when asked. They are "
+            "the ONLY erased events you know the content of: never invent others or add details.")
+    if lines:
+        text += "\n" + "\n".join(lines)
+    if missing:
+        text += (f"\n  - {missing} other erased event(s) are no longer in memory: say you "
+                 "don't remember what they were.")
+    return text
 
 
 def canned_mood_line(mood: str) -> str:

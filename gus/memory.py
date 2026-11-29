@@ -21,6 +21,12 @@ logger = logging.getLogger("gus.memory")
 ROLLBACK_KINDS = ("ROLLED_BACK", "REINCARNATED")
 CHAT_KIND = "chat"
 
+# Recovered memories in the LLM prompt (M3B recall): bounded to keep inference cheap.
+RECOVERED_MAX_ITEMS = 6        # newest restores first
+RECOVERED_MAX_FIELD = 160      # chars per user line / per reply
+RECOVERED_MAX_TOTAL = 1500     # chars for the whole block's content
+RECOVERED_MAX_SPAN = 50        # never fetch more than this many seqs per refresh
+
 
 def make_store(config):
     """Upstash through the Sprites gateway, or a JSON file outside GUS_HOME locally."""
@@ -83,6 +89,10 @@ class Memory:
         # replays the rewind (that stays driven by self.rollback).
         self.rollback_history: list[dict[str, Any]] = []
         self._restore_ranges: list[tuple[int, int, str | None]] = []  # (from, to, restore_id)
+        # Bounded selection of events erased from disk by stored restores, read
+        # back from external memory for the LLM prompt (never invented).
+        self.recovered_cache: list[dict[str, Any]] = []
+        self._recovered_key: tuple | None = None
 
     @property
     def soul(self) -> Soul:
@@ -129,6 +139,59 @@ class Memory:
             for r in out
             if isinstance(r["from_seq"], int) and isinstance(r["to_seq"], int)
         ]
+        self._refresh_recovered_locked()
+
+    def _refresh_recovered_locked(self) -> None:
+        """Rebuild recovered_cache from the stored events inside the restore
+        ranges, only when the set of restores changed. Lock held. A store
+        failure keeps the last known list. Bounded by RECOVERED_* limits."""
+        key = tuple(self._restore_ranges)
+        if key == self._recovered_key:
+            return
+        wanted: list[tuple[int, str | None, str | None]] = []  # (seq, restore_id, detected_at)
+        detected = {r["restore_id"]: r.get("detected_at") for r in self.rollback_history}
+        for from_seq, to_seq, restore_id in reversed(self._restore_ranges):  # newest first
+            for seq in range(from_seq, to_seq + 1):
+                if len(wanted) >= RECOVERED_MAX_SPAN:
+                    break
+                wanted.append((seq, restore_id, detected.get(restore_id)))
+        if not wanted:
+            self.recovered_cache, self._recovered_key = [], key
+            return
+        events = self.soul.events([seq for seq, _, _ in wanted])
+        if self.soul.degraded:
+            return  # keep the last known list; retry on the next refresh
+        by_seq = {ev.seq: ev for ev in events}
+        items: list[dict[str, Any]] = []
+        total = 0
+        for seq, restore_id, detected_at in wanted:  # newest restore first
+            if len(items) >= RECOVERED_MAX_ITEMS:
+                break
+            ev = by_seq.get(seq)
+            if ev is None:
+                item = {"seq": seq, "restore_id": restore_id, "detected_at": detected_at,
+                        "kind": "missing"}
+                size = 40
+            elif ev.kind == CHAT_KIND and isinstance(ev.data, dict):
+                item = {"seq": seq, "restore_id": restore_id, "detected_at": detected_at,
+                        "kind": "chat",
+                        "user": _clip(ev.data.get("user", ""), RECOVERED_MAX_FIELD),
+                        "reply": _clip(ev.data.get("reply", ""), RECOVERED_MAX_FIELD)}
+                size = len(item["user"]) + len(item["reply"])
+            else:
+                item = {"seq": seq, "restore_id": restore_id, "detected_at": detected_at,
+                        "kind": ev.kind, "label": label_for(ev.kind, ev.data or {})}
+                size = len(item["label"])
+            if total + size > RECOVERED_MAX_TOTAL:
+                break
+            items.append(item)
+            total += size
+        items.sort(key=lambda it: it["seq"])
+        self.recovered_cache, self._recovered_key = items, key
+
+    def recovered_memories(self) -> list[dict[str, Any]]:
+        """The cached bounded recovered-memory selection (never hits the store)."""
+        return [dict(it) for it in self.recovered_cache]
 
     def _restore_id_for_seq(self, seq: int) -> str | None:
         """The most recent restore whose [from_seq, to_seq] contains seq."""

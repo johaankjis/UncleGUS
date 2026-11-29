@@ -269,6 +269,18 @@ class Soul:
             self._degrade(str(e))
         return self._events[-limit:] if limit > 0 else []
 
+    def events(self, seqs) -> list:
+        """Stored events for the given seqs (oldest first), straight from the
+        store -- including events a rollback erased from the local disk.
+        Missing seqs are simply absent; [] if the store is unavailable.
+
+        A successful read never clears ``degraded``."""
+        try:
+            return self._stored_events(seqs)
+        except SoulUnavailable as e:
+            self._degrade(str(e))
+            return []
+
     def restores(self) -> list:
         """Rollback records, oldest first; [] if the store is unavailable.
 
