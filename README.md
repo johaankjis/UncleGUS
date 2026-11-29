@@ -43,7 +43,7 @@ Built for Fly.io Hacksgiving 2026. Sprites connectors used: **Upstash Redis** (m
 Python 3.11+:
 
 ```bash
-python3 -m venv .venv
+python3 -m venv .venv               # if ensurepip is missing (Debian/Ubuntu): sudo apt install python3-venv
 .venv/bin/pip install -r requirements.txt
 MOCK_CONNECTORS=1 .venv/bin/uvicorn gus.main:app --host 0.0.0.0 --port 8080
 ```
@@ -74,6 +74,7 @@ See [`docs/03_SPRITE_SOUL.md`](docs/03_SPRITE_SOUL.md) for the full API.
 ## Tests
 
 ```bash
+.venv/bin/pip install -r requirements-dev.txt   # pytest + pytest-asyncio
 .venv/bin/python -m pytest -q          # backend (spritesoul + gus)
 node --test web/tests/                 # frontend logic
 node scripts/web_build.mjs --check     # web/build.json freshness
@@ -98,4 +99,6 @@ node scripts/web_build.mjs --check     # web/build.json freshness
 | Email | **Mock** (`MockMailer` writes a "mock outbox" document in the soul; the Resend path exists but is disabled unless all five `GUS_EMAIL_*`/`RESEND_*` variables are set deliberately) |
 | Pushover / Exa | **Not implemented** (named in the early design docs; no code ships) |
 
-No license file exists in this repository yet.
+## License
+
+MIT. See [`LICENSE`](LICENSE).

@@ -79,7 +79,7 @@ Voice-over line for honesty: *"Everything here is real infrastructure: the Fly S
   sprite exec -s <sprite-name> --no-stdin -- curl -s localhost:8080/api/state \
     | python3 -c 'import json,sys;d=json.load(sys.stdin);r=d["rollback"];print(d["memory"]["boot"],d["mood"],r["detected"],[(i["seq"],i["label"]) for i in r["lost"]])'
   ```
-  Expected: `ROLLED_BACK SHOOK True [...erased events...]`.
+  Expected: `ROLLED_BACK <mood> True [...erased events...]`. The mood is `SHOOK` right after the reload (shot 8). Gus stays SHOOK until he has replied twice or 5 minutes have passed (`GUS_SHOOK_S`, default 300 s), so after shots 9–10 it reads a normal mood such as `GROGGY` or `CONTENT`. That is expected: `ROLLED_BACK`, `True` and the lost list stay until the next service restart. To show `SHOOK` on camera, run this command right after shot 8, before the two chats.
 * **Recovered memory**, the erased turns flagged `recovered`:
   ```bash
   sprite exec -s <sprite-name> --no-stdin -- curl -s localhost:8080/api/history \
