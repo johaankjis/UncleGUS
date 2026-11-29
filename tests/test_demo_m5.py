@@ -189,3 +189,20 @@ def test_demo_m5_plan_only_makes_no_changes(tmp_path):
         assert not any(checkpoints.iterdir()), "plan-only created a checkpoint"
     assert data["local_journal"] == {} and data["external_memory"] == {}
     assert data["rest_fallback"] == []
+
+
+def test_redact_hides_org_in_restore_output_known_and_unknown():
+    # `sprite restore` prints "<org>: Restoring checkpoint vN for sprite <name>"
+    line = "acme-flyorg-77: Restoring checkpoint v10 for sprite uncle-gus-m3a"
+    info = "Name: uncle-gus-m3a\nOrganization: acme-flyorg-77\nURL: https://uncle-gus-m3a-abcde.sprites.app"
+    org = demo_m5.org_from_info(info)
+    assert org == "acme-flyorg-77"
+    out = demo_m5.redact(line + "\n" + info, None, org)
+    assert "acme-flyorg-77" not in out and out.count("<org>") >= 2
+    assert ".sprites.app" not in out
+    # org not learned (e.g. info failed): the CLI prefix is still redacted
+    out2 = demo_m5.redact(line)
+    assert "acme-flyorg-77" not in out2 and out2.startswith("<org>: Restoring checkpoint v10")
+    # JSON structures: values and keys
+    obj = demo_m5.redact_obj({"acme-flyorg-77": ["x acme-flyorg-77 y"]}, None, org)
+    assert "acme-flyorg-77" not in str(obj)

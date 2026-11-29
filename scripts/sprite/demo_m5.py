@@ -92,9 +92,22 @@ def parse_checkpoint_version(out: str) -> str | None:
     return m.group(1) if m else None
 
 
-def redact(text: str, gateway: str | None = None) -> str:
+def org_from_info(info: str) -> str | None:
+    """The Fly org name from `sprite info` ("Organization: <name>"), or None."""
+    m = re.search(r"(?im)^\s*org(?:anization)?\s*[:=]\s*(\S+)", info or "")
+    return m.group(1) if m else None
+
+
+def redact(text: str, gateway: str | None = None, org: str | None = None) -> str:
     """Evidence must never show gateway URLs, the *.sprites.app suffix or the
-    org name (contract §2): they become <gateway>, <redacted> and <org>."""
+    org name (contract §2): they become <gateway>, <redacted> and <org>.
+    The org is replaced wherever it appears when known (`sprite restore` prints
+    "<org>: Restoring checkpoint ..."), and the CLI's "<word>: Restoring/Checkpoint"
+    prefix is redacted even when it is not known."""
+    if org and len(org) >= 3:
+        text = re.sub(re.escape(org), "<org>", text, flags=re.I)
+    text = re.sub(r"(?im)^(\s*)[\w.-]+(:\s+(?:Restoring|Restored|Creating|Created|Checkpoint)\b)",
+                  r"\1<org>\2", text)
     if gateway:
         for form in {gateway, gateway.rstrip("/")}:
             text = text.replace(form, "<gateway>")
@@ -105,20 +118,21 @@ def redact(text: str, gateway: str | None = None) -> str:
     return text
 
 
-def redact_obj(obj, gateway: str | None):
-    """redact() applied to every string in a JSON-serialisable structure."""
+def redact_obj(obj, gateway: str | None, org: str | None = None):
+    """redact() applied to every string (keys included) in a JSON-serialisable structure."""
     if isinstance(obj, str):
-        return redact(obj, gateway)
+        return redact(obj, gateway, org)
     if isinstance(obj, list):
-        return [redact_obj(x, gateway) for x in obj]
+        return [redact_obj(x, gateway, org) for x in obj]
     if isinstance(obj, dict):
-        return {k: redact_obj(v, gateway) for k, v in obj.items()}
+        return {redact(str(k), gateway, org): redact_obj(v, gateway, org) for k, v in obj.items()}
     return obj
 
 
 class Run:
     def __init__(self, a):
         self.a = a
+        self.org: str | None = None  # Fly org name, learned from `sprite info` (D1); redacted
         self.log: list[str] = []
         self._combined = False
         self.results: list[tuple[str, str, str]] = []  # (proof id, status, detail)
@@ -297,6 +311,7 @@ class Run:
         osrel = self.on("bash", "-c", "uname -a; grep PRETTY_NAME /etc/os-release; hostname")
         svc = self.on("sprite-env", "services", "list", check=False)
         info = self.sprite("info", "-s", a.sprite, check=False)
+        self.org = org_from_info(info)  # redacted from every evidence line from now on
         s0 = self.api("/api/state")
         self.data["deployed_sha"] = sha or None
         url = re.search(r"https://[\w.-]+\.sprites\.app", info)
@@ -538,9 +553,9 @@ class Run:
             "```text", *self.log, "```", "",
         ]
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(redact("\n".join(lines), self.a.gateway))
+        path.write_text(redact("\n".join(lines), self.a.gateway, self.org))
         json_path = path.with_suffix(".json")
-        json_path.write_text(json.dumps(redact_obj(self.data, self.a.gateway), indent=2))
+        json_path.write_text(json.dumps(redact_obj(self.data, self.a.gateway, self.org), indent=2))
         print(f"\nevidence written to {path} and {json_path}")
 
 
