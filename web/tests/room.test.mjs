@@ -341,3 +341,49 @@ describe('room: renderer effect timers end (rAF clock vs Date.now regression)', 
     }
   });
 });
+
+describe('room: mock rollback is a single event (VHS ends while polling continues)', () => {
+  it('one R press -> rewind plays once and ends even though the mock is polled every 1.5 s; a second R replays it', async () => {
+    const { createRoomRenderer } = await import('../room.js');
+    const { createMockAdapter } = await import('../mock.js');
+    const ctxStub = new Proxy({}, {
+      get: (t, k) => (k in t ? t[k] : () => ({ addColorStop() {} })),
+      set: (t, k, v) => { t[k] = v; return true; },
+    });
+    const classes = new Set();
+    const vhsOverlayEl = { hidden: true, classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)), contains: (c) => classes.has(c) } };
+    const canvas = { width: 1376, height: 768, getContext: () => ctxStub, addEventListener() {}, removeEventListener() {}, getBoundingClientRect: () => ({ width: 0, height: 0 }) };
+
+    let rafCb = null;
+    const realRaf = globalThis.requestAnimationFrame;
+    const realCaf = globalThis.cancelAnimationFrame;
+    const realNow = Date.now;
+    let fakeNow = 1_796_000_000_000;
+    globalThis.requestAnimationFrame = (cb) => { rafCb = cb; return 1; };
+    globalThis.cancelAnimationFrame = () => {};
+    Date.now = () => fakeNow;
+    try {
+      const mock = createMockAdapter({ nowFn: () => new Date(fakeNow) });
+      const room = createRoomRenderer({ canvas, vhsOverlayEl, spritesBaseUrl: 'data:' });
+      const poll = async () => { room.applyState(await mock.getState()); rafCb(0); };
+      await poll();
+      assert.equal(classes.has('is-rewinding'), false, 'no rewind before any rollback');
+
+      mock.triggerRollback();
+      await poll();
+      assert.equal(classes.has('is-rewinding'), true, 'R starts the rewind');
+      for (let i = 0; i < 6; i += 1) { fakeNow += 1500; await poll(); }
+      assert.equal(classes.has('is-rewinding'), false, 'rewind must end while polling continues');
+
+      fakeNow += 1500;
+      mock.triggerRollback();
+      await poll();
+      assert.equal(classes.has('is-rewinding'), true, 'a second rollback replays the rewind');
+      room.destroy();
+    } finally {
+      Date.now = realNow;
+      globalThis.requestAnimationFrame = realRaf;
+      globalThis.cancelAnimationFrame = realCaf;
+    }
+  });
+});

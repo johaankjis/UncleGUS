@@ -181,6 +181,9 @@ export function createMockAdapter({
   let customLessons = null;
   let customSeqBoost = 0;
   let customRollbackCount = 0;
+  // Stamped once per triggerRollback(), like gus/memory.py reconcile(): a fresh value on
+  // every poll would look like a new rollback each time and restart the VHS rewind forever.
+  let customDetectedAtIso = null;
 
   function buildStateSnapshot() {
     const now = nowFn();
@@ -212,7 +215,7 @@ export function createMockAdapter({
     const activeLessons = customLessons !== null ? customLessons : [...(preset.lessons || [])];
     const detectedAt =
       customRollbackCount > 0 && preset.rollback.detected
-        ? toIsoSeconds(now)
+        ? customDetectedAtIso
         : preset.rollback.detected_at || null;
     const restoreId = preset.rollback.detected
       ? customRollbackCount > 0
@@ -418,6 +421,7 @@ export function createMockAdapter({
 
     triggerRollback() {
       customRollbackCount += 1;
+      customDetectedAtIso = toIsoSeconds(nowFn());
       customSeqBoost += 1;
       pinnedMood = 'SHOOK';
       moodIndex = MOODS.indexOf('SHOOK');
