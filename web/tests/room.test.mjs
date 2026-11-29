@@ -12,6 +12,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 
 import {
+  ROOM_WIDTH,
+  ROOM_HEIGHT,
   PIE_STAGES,
   PIE_FRAME_ORDER,
   selectGusAnimation,
@@ -19,6 +21,8 @@ import {
   detectRollbackEdge,
   detectMemoryRecall,
   computeAnimationFrame,
+  getRoomHotspotRects,
+  getGusHeadAnchor,
 } from '../room.js';
 import { MOODS } from '../state_view.js';
 import { createMockAdapter } from '../mock.js';
@@ -387,3 +391,40 @@ describe('room: mock rollback is a single event (VHS ends while polling continue
     }
   });
 });
+
+describe('room: getRoomHotspotRects & getGusHeadAnchor', () => {
+  it('returns valid non-overlapping room-space rects for all 6 contract objects', () => {
+    const rects = getRoomHotspotRects({ mood: 'CONTENT', activity: 'at_table' });
+    const ids = Object.keys(rects).sort();
+    assert.deepEqual(ids, ['clock', 'fireplace', 'gus', 'notebook', 'pie', 'table']);
+    for (const [id, r] of Object.entries(rects)) {
+      assert.ok(r.x >= 0 && r.y >= 0, `${id} starts inside room`);
+      assert.ok(r.w > 40 && r.h > 40, `${id} has tappable dimensions`);
+      assert.ok(r.x + r.w <= ROOM_WIDTH && r.y + r.h <= ROOM_HEIGHT, `${id} stays inside room bounds`);
+    }
+    // Verify standing Gus does not collide with dining table centerpiece
+    assert.ok(rects.gus.x >= rects.table.x + rects.table.w, 'gus at table clears table hotspot');
+    // Verify notebook does not overlap pie
+    assert.ok(rects.notebook.y + rects.notebook.h <= rects.pie.y + 4, 'notebook stays above pie');
+  });
+
+  it('moves Gus hotspot and head anchor from table to couch for DROWSY and GROGGY', () => {
+    const atTable = getRoomHotspotRects({ mood: 'CONTENT' }).gus;
+    const onCouchDrowsy = getRoomHotspotRects({ mood: 'DROWSY' }).gus;
+    const onCouchGroggy = getRoomHotspotRects({ mood: 'GROGGY' }).gus;
+
+    assert.equal(atTable.placement, 'gus_table');
+    assert.equal(onCouchDrowsy.placement, 'gus_couch');
+    assert.equal(onCouchGroggy.placement, 'gus_couch');
+    assert.ok(onCouchDrowsy.x > atTable.x + 150, 'couch hotspot shifts right toward couch');
+
+    const headTable = getGusHeadAnchor({ mood: 'HEATED' });
+    const headCouch = getGusHeadAnchor({ mood: 'DROWSY' });
+    assert.equal(headTable.placement, 'gus_table');
+    assert.equal(headCouch.placement, 'gus_couch');
+    assert.ok(headCouch.x > headTable.x + 150);
+    assert.ok(headTable.y > 0 && headTable.y < atTable.y + 40);
+    assert.ok(headCouch.y > 0 && headCouch.y < onCouchDrowsy.y + 40);
+  });
+});
+

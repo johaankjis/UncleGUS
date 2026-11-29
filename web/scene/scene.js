@@ -1,42 +1,423 @@
-// web/scene/scene.js — PLACEHOLDER (manager). Worker A replaces this file.
-// Minimal room: full-viewport canvas + one plain button per hotspot, wired to the contract.
-import { createRoomRenderer } from '../room.js';
-import { HOTSPOTS } from '../app/contract.js';
+// web/scene/scene.js — Worker A. The immersive pixel-art room IS the application.
+// Full-viewport Canvas room + interactive hotspots + game-style HUD + speech
+// bubble + VHS rewind overlay + offline mock controls.
+import { createRoomRenderer, ROOM_WIDTH, ROOM_HEIGHT } from '../room.js';
+import { HOTSPOTS, PANEL_IDS } from '../app/contract.js';
+import {
+  computeStageLayout,
+  clampPan,
+  roomPointToViewport,
+  roomRectToViewport,
+  panToRoomPoint,
+  panForRect,
+  truncateSpeech,
+  computeHudStatus,
+} from './geometry.js';
+
+const HOTSPOT_IDS = Object.keys(HOTSPOTS);
+const CHAT_BUBBLE_MS = 9000;
 
 export function createScene({ root, store, panels, actions }) {
   const doc = root.ownerDocument;
-  const canvas = doc.createElement('canvas');
-  canvas.width = 1376;
-  canvas.height = 768;
-  canvas.className = 'scene-canvas';
-  canvas.setAttribute('aria-label', 'Uncle Gus Thanksgiving room');
+  const win = doc.defaultView;
+  const reducedQuery = win.matchMedia('(prefers-reduced-motion: reduce)');
+  const prefersReducedMotion = () => Boolean(reducedQuery && reducedQuery.matches);
+
+  root.classList.add('scene');
+  const el = (tag, className) => {
+    const n = doc.createElement(tag);
+    if (className) n.className = className;
+    return n;
+  };
+
+  // ---------------------------------------------------------------- DOM
+  const canvas = el('canvas', 'room-canvas');
+  canvas.width = ROOM_WIDTH;
+  canvas.height = ROOM_HEIGHT;
+  canvas.setAttribute('aria-label', "Uncle Gus's Thanksgiving dining room");
+  canvas.setAttribute('role', 'img');
   root.appendChild(canvas);
 
-  const room = createRoomRenderer({ canvas });
-  const unsub = store.subscribe((ev) => {
-    if (ev.type === 'state') room.applyState(ev.state);
-    if (ev.type === 'fx' && ev.name === 'rewind') room.triggerVhsRewind();
-    if (ev.type === 'fx' && ev.name === 'recall') room.triggerMemoryRecall(ev.reason || 'fx');
-  });
+  const vignette = el('div', 'room-vignette');
+  root.appendChild(vignette);
 
-  const nav = doc.createElement('nav');
-  nav.className = 'scene-placeholder-nav';
-  for (const [id, h] of Object.entries(HOTSPOTS)) {
-    const b = doc.createElement('button');
+  // VHS rewind overlay (z --z-vhs, pointer-events: none)
+  const vhsOverlay = el('div', 'vhs-rewind-overlay');
+  vhsOverlay.hidden = true;
+  vhsOverlay.setAttribute('aria-hidden', 'true');
+  vhsOverlay.innerHTML =
+    '<div class="vhs-scanlines"></div>' +
+    '<div class="vhs-tracking-bar"></div>' +
+    '<div class="vhs-osd vhs-osd-top"><span class="vhs-osd-play">&#9664;&#9664; REW</span>' +
+    '<span class="vhs-osd-time">SP 0:00</span></div>' +
+    '<div class="vhs-osd vhs-osd-bottom">&#9664;&#9664; REWIND — restoring checkpoint</div>';
+  root.appendChild(vhsOverlay);
+
+  // HUD pills: notebook glow + pie stage (driven by room.js)
+  const notebookIndicator = el('span', 'prop-pill notebook-pill');
+  notebookIndicator.hidden = true;
+  notebookIndicator.textContent = '✦ notebook';
+  const pieIndicator = el('span', 'prop-pill pie-pill');
+  const propHud = el('div', 'prop-hud');
+  propHud.append(notebookIndicator, pieIndicator);
+  root.appendChild(propHud);
+
+  // Hotspots
+  const hotspotLayer = el('div', 'hotspot-layer');
+  const hotspotButtons = {};
+  for (const id of HOTSPOT_IDS) {
+    const h = HOTSPOTS[id];
+    const b = el('button', 'hotspot');
     b.type = 'button';
     b.dataset.hotspot = id;
-    b.textContent = h.label;
-    b.addEventListener('click', () => panels.open(h.panel, { page: h.page ?? null, source: 'hotspot' }));
-    nav.appendChild(b);
+    b.dataset.tip = h.label;
+    b.setAttribute('aria-label', h.label);
+    b.addEventListener('click', () => {
+      if (id === 'notebook') room.triggerMemoryRecall('notebook_clicked');
+      panels.open(h.panel, { page: h.page ?? null, source: 'hotspot' });
+    });
+    b.addEventListener('focus', () => {
+      const r = room.getHotspotRects()[id];
+      if (r) setPan(panForRect(r, layoutNow(), pan.x, pan.y));
+      // Native focus may scroll a hidden-overflow ancestor (scrollIntoView);
+      // the camera pan is ours — undo any induced scroll.
+      resetScrolls();
+    });
+    hotspotLayer.appendChild(b);
+    hotspotButtons[id] = b;
   }
-  root.appendChild(nav);
-  void actions;
+  root.appendChild(hotspotLayer);
+
+  // Speech bubble
+  const bubble = el('button', 'speech-bubble');
+  bubble.type = 'button';
+  const bubbleText = el('span', 'speech-bubble-text');
+  bubble.appendChild(bubbleText);
+  bubble.setAttribute('aria-label', 'What Uncle Gus is saying — opens chat');
+  bubble.addEventListener('click', () => panels.open('chat', { page: null, source: 'bubble' }));
+  const bubbleTail = el('span', 'speech-bubble-tail');
+  bubble.appendChild(bubbleTail);
+  root.appendChild(bubble);
+
+  // HUD
+  const hud = el('header', 'hud');
+  hud.setAttribute('role', 'toolbar');
+  hud.setAttribute('aria-label', 'Uncle Gus controls');
+  const panelGroup = el('div', 'hud-group hud-panels');
+  const panelButtons = {};
+  const PANEL_LABELS = { chat: 'Chat', memory: 'Memory', body: 'Body', clock: 'Clock', planning: 'Plan' };
+  for (const id of PANEL_IDS) {
+    const b = el('button', 'pixel-btn hud-btn hud-panel-btn');
+    b.type = 'button';
+    b.dataset.panel = id;
+    b.textContent = PANEL_LABELS[id];
+    b.setAttribute('aria-pressed', 'false');
+    b.addEventListener('click', () => panels.open(id, { source: 'hud' }));
+    panelGroup.appendChild(b);
+    panelButtons[id] = b;
+  }
+  const statusGroup = el('div', 'hud-group hud-status');
+  const moodBadge = el('span', 'hud-badge hud-mood');
+  const brainBadge = el('span', 'hud-badge hud-brain');
+  const memBadge = el('span', 'hud-badge hud-memory');
+  const connBadge = el('button', 'hud-badge hud-conn');
+  connBadge.type = 'button';
+  connBadge.addEventListener('click', () => actions.wake());
+  statusGroup.append(moodBadge, brainBadge, memBadge, connBadge);
+  hud.append(panelGroup, statusGroup);
+  root.appendChild(hud);
+
+  // Mock strip
+  let mockStripEl = null;
+  if (actions.mock) {
+    mockStripEl = buildMockStrip(root, actions.mock);
+  }
+
+  // ---------------------------------------------------------------- room
+  const room = createRoomRenderer({
+    canvas,
+    vhsOverlayEl: vhsOverlay,
+    notebookIndicatorEl: notebookIndicator,
+    pieStageIndicatorEl: pieIndicator,
+  });
+
+  // ---------------------------------------------------------------- pan + layout
+  let pan = { x: 0, y: 0 };
+  let layout = computeStageLayout(root.clientWidth, root.clientHeight);
+  let lastGusPlacement = null;
+
+  function layoutNow() {
+    const w = root.clientWidth;
+    const h = root.clientHeight;
+    if (w > 0 && h > 0) layout = computeStageLayout(w, h);
+    return layout;
+  }
+
+  function setPan(nextPan) {
+    layout = layoutNow();
+    pan = clampPan(nextPan.x, nextPan.y, layout);
+    applyLayout();
+  }
+
+  function applyLayout() {
+    layout = layoutNow();
+    canvas.style.width = `${layout.drawnW}px`;
+    canvas.style.height = `${layout.drawnH}px`;
+    canvas.style.left = `${layout.baseOffsetX + pan.x}px`;
+    canvas.style.top = `${layout.baseOffsetY + pan.y}px`;
+
+    const rects = room.getHotspotRects();
+    for (const id of HOTSPOT_IDS) {
+      const b = hotspotButtons[id];
+      const r = rects[id];
+      if (!r) { b.style.display = 'none'; continue; }
+      const v = roomRectToViewport(r, layout, pan.x, pan.y);
+      b.style.display = '';
+      b.style.left = `${v.left}px`;
+      b.style.top = `${v.top}px`;
+      b.style.width = `${v.width}px`;
+      b.style.height = `${v.height}px`;
+    }
+    positionBubble();
+  }
+
+  function positionBubble() {
+    const anchor = room.getGusHeadAnchor();
+    const pt = roomPointToViewport(anchor.x, anchor.y, layout, pan.x, pan.y);
+    const bw = Math.min(300, Math.max(180, layout.viewportW * 0.4));
+    bubble.style.width = `${bw}px`;
+    const half = bw / 2;
+    const x = Math.min(Math.max(pt.x, half + 4), layout.viewportW - half - 4);
+    bubble.style.left = `${x}px`;
+    bubble.style.top = `${Math.max(4, pt.y - 8)}px`;
+  }
+
+// Pan follow: keep Gus's placement change (table <-> couch) on screen.
+  function panFollowGus() {
+    const anchor = room.getGusHeadAnchor();
+    const target = panToRoomPoint(anchor.x, anchor.y - 60, layout);
+    setPan(target);
+  }
+
+  // The room is the app; nothing should ever be scrolled. Browsers still allow
+  // programmatic scrolling of overflow:hidden boxes (e.g. focus scrollIntoView).
+  function resetScrolls() {
+    for (const sc of [doc.documentElement, doc.body, root]) {
+      if (!sc) continue;
+      if (sc.scrollTop) sc.scrollTop = 0;
+      if (sc.scrollLeft) sc.scrollLeft = 0;
+    }
+    if (win.scrollX !== 0 || win.scrollY !== 0) win.scrollTo(0, 0);
+  }
+  const onScroll = () => resetScrolls();
+  win.addEventListener('scroll', onScroll, { passive: true, capture: true });
+
+  // ---------------------------------------------------------------- drag pan
+  let drag = null;
+  function onPointerDown(e) {
+    if (e.target.closest('button')) return;
+    if (layout.maxPanX <= 0 && layout.maxPanY <= 0) return;
+    drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, baseX: pan.x, baseY: pan.y };
+    try { root.setPointerCapture(e.pointerId); } catch {}
+  }
+  function onPointerMove(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const next = clampPan(
+      drag.baseX + (e.clientX - drag.startX),
+      drag.baseY + (e.clientY - drag.startY),
+      layout
+    );
+    pan = next;
+    applyLayout();
+  }
+  function onPointerUp(e) {
+    if (drag && e.pointerId === drag.id) {
+      try { root.releasePointerCapture(e.pointerId); } catch {}
+    }
+    drag = null;
+  }
+  root.addEventListener('pointerdown', onPointerDown);
+  root.addEventListener('pointermove', onPointerMove);
+  root.addEventListener('pointerup', onPointerUp);
+  root.addEventListener('pointercancel', onPointerUp);
+
+  // ---------------------------------------------------------------- store wiring
+  let chatOverrideUntil = 0;
+  let chatTimer = 0;
+  let typeTimer = 0;
+  let typeText = '';
+
+  function stopTyping() {
+    if (typeTimer) { win.clearInterval(typeTimer); typeTimer = 0; }
+  }
+
+  function setBubbleText(text, { typeIn = true } = {}) {
+    const full = truncateSpeech(text);
+    stopTyping();
+    if (!typeIn || prefersReducedMotion() || !full) {
+      bubbleText.textContent = full;
+      bubble.classList.add('is-visible');
+      typeText = '';
+      return;
+    }
+    let shown = 0;
+    bubble.classList.add('is-visible');
+    bubbleText.textContent = '';
+    typeText = full;
+    typeTimer = win.setInterval(() => {
+      shown += 2;
+      if (shown >= typeText.length) {
+        stopTyping();
+        bubbleText.textContent = typeText;
+        return;
+      }
+      bubbleText.textContent = typeText.slice(0, shown);
+    }, 24);
+  }
+
+  function updateFromVm(vm) {
+    if (!vm) return;
+    moodBadge.textContent = vm.moodMeta.badgeText;
+    brainBadge.textContent = vm.brain.badgeText;
+    memBadge.textContent = vm.rollback?.detected ? '◀ rolled back · memory intact' : vm.memory.badgeText;
+    memBadge.classList.toggle('is-rollback', Boolean(vm.rollback?.detected));
+    const now = Date.now();
+    if (now >= chatOverrideUntil) setBubbleText(vm.speech);
+  }
+
+  function applyConnection(conn, vm) {
+    const status = computeHudStatus(vm, conn);
+    connBadge.textContent = status.text;
+    connBadge.dataset.kind = status.kind;
+    connBadge.classList.toggle('is-wake', status.wake);
+    connBadge.classList.toggle('is-bad', status.kind === 'getting_up' || status.kind === 'connecting');
+    root.classList.toggle('is-dimmed', status.dim);
+    if (status.wake) {
+      connBadge.title = 'Click to wake Uncle Gus';
+    } else {
+      connBadge.removeAttribute('title');
+      connBadge.classList.remove('is-wake');
+    }
+  }
+
+  const unsubStore = store.subscribe((ev) => {
+    if (ev.type === 'state') {
+      room.applyState(ev.state);
+      const placement = room.getHotspotRects().gus.placement;
+      if (lastGusPlacement !== null && placement !== lastGusPlacement) panFollowGus();
+      lastGusPlacement = placement;
+      applyLayout();
+      updateFromVm(ev.vm);
+      applyConnection(store.getConnection(), ev.vm);
+      if (mockStripEl && ev.state?.mood) {
+        mockStripEl.querySelectorAll('[data-mood]').forEach((b) => {
+          b.classList.toggle('is-active-mood', b.dataset.mood === ev.state.mood);
+        });
+      }
+    } else if (ev.type === 'fx') {
+      if (ev.name === 'rewind') room.triggerVhsRewind();
+      else if (ev.name === 'recall') room.triggerMemoryRecall(ev.reason || 'fx');
+    } else if (ev.type === 'connection') {
+      applyConnection(ev.connection, store.getViewModel());
+    } else if (ev.type === 'history') {
+      const lastGus = [...ev.messages].reverse().find((m) => m.role === 'gus');
+      if (lastGus) {
+        const now = Date.now();
+        if (now >= chatOverrideUntil) {
+          setBubbleText(truncateSpeech(lastGus.text));
+          chatOverrideUntil = now + CHAT_BUBBLE_MS;
+          win.clearTimeout(chatTimer);
+          chatTimer = win.setTimeout(() => {
+            if (Date.now() >= chatOverrideUntil) {
+              const vm = store.getViewModel();
+              if (vm) setBubbleText(vm.speech);
+            }
+          }, CHAT_BUBBLE_MS + 250);
+        }
+      }
+    }
+  });
+
+  const unsubPanels = panels.subscribe((_ev, snap) => {
+    for (const id of PANEL_IDS) {
+      const active = Boolean(snap && snap.panelId === id);
+      panelButtons[id].classList.toggle('is-active', active);
+      panelButtons[id].setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  });
+
+  // ---------------------------------------------------------------- resize
+  const onResize = () => {
+    layoutNow();
+    pan = clampPan(pan.x, pan.y, layout);
+    applyLayout();
+  };
+  win.addEventListener('resize', onResize);
+  // ---------------------------------------------------------------- init
+  const vm0 = store.getViewModel();
+  if (vm0) updateFromVm(vm0);
+  applyConnection(store.getConnection(), vm0);
+  layoutNow();
+  panFollowGus();
+  applyLayout();
 
   return {
     destroy() {
-      unsub();
+      stopTyping();
+      win.clearTimeout(chatTimer);
+      win.removeEventListener('resize', onResize);
+      root.removeEventListener('pointerdown', onPointerDown);
+      root.removeEventListener('pointermove', onPointerMove);
+      root.removeEventListener('pointerup', onPointerUp);
+      root.removeEventListener('pointercancel', onPointerUp);
+      unsubStore();
+      unsubPanels();
+      win.removeEventListener('scroll', onScroll, true);
       room.destroy();
+      root.classList.remove('scene', 'is-dimmed');
       root.replaceChildren();
     },
   };
 }
+
+function buildMockStrip(root, mock) {
+  const doc = root.ownerDocument;
+  const el = (cls) => {
+    const n = doc.createElement('button');
+    n.type = 'button';
+    n.className = `pixel-btn ${cls}`;
+    return n;
+  };
+  const strip = doc.createElement('div');
+  strip.className = 'mock-strip';
+  strip.setAttribute('aria-label', 'Offline demo controls');
+
+  mock.moods.forEach((mood, i) => {
+    const b = el('mock-mood-btn');
+    b.textContent = `${i + 1} ${mood.slice(0, 1)}${mood.slice(1).toLowerCase()}`;
+    b.title = `Set mood ${i + 1}: ${mood}`;
+    b.dataset.mood = mood;
+    b.addEventListener('click', () => mock.setMood(mood));
+    strip.appendChild(b);  });
+  const auto = el('mock-mood-btn');
+  auto.textContent = '0 Auto';
+  auto.title = 'Automatic mood (key 0)';
+  auto.addEventListener('click', () => mock.setMood('AUTO'));
+  strip.appendChild(auto);
+  const pie = el('mock-action-btn');
+  pie.textContent = 'Eat pie';
+  pie.title = 'Cycle stomach fullness (key P)';
+  pie.addEventListener('click', () => mock.cycleStomach());
+  const recall = el('mock-action-btn');
+  recall.textContent = 'Recall memory';
+  recall.title = 'Trigger a notebook memory recall (key M)';
+  recall.addEventListener('click', () => mock.recallMemory());
+  const rew = el('mock-action-btn mock-rewind-btn');
+  rew.textContent = '\u25C0\u25C0 Rewind';
+  rew.title = 'Simulate a checkpoint rollback (key R)';
+  rew.addEventListener('click', () => mock.triggerRollback());
+  strip.append(pie, recall, rew);
+  root.appendChild(strip);
+  return strip;
+}
+

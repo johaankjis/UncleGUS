@@ -320,6 +320,117 @@ export const DEFAULT_ATLAS = Object.freeze({
   },
 });
 
+export const ROOM_WIDTH = 1376;
+export const ROOM_HEIGHT = 768;
+
+/**
+ * Pure hotspot bounding boxes in room coordinates (1376x768) for the 6 contract objects:
+ * gus, notebook, pie, fireplace, clock, table.
+ * Gus's rect dynamically follows `selectGusAnimation(state).placement` (gus_table vs gus_couch).
+ */
+export function getRoomHotspotRects(state = {}, atlas = DEFAULT_ATLAS) {
+  const placements = atlas?.room?.placements || DEFAULT_ATLAS.room.placements;
+  const fallback = DEFAULT_ATLAS.room.placements;
+  const p = (key) => placements[key] || fallback[key];
+
+  const gusAnim = selectGusAnimation(state);
+  const gusPlacement = gusAnim.placement === 'gus_couch' ? 'gus_couch' : 'gus_table';
+  const gp = p(gusPlacement);
+
+  const gusRect =
+    gusPlacement === 'gus_couch'
+      ? {
+          x: Math.round(gp.x - 90),
+          y: Math.round(gp.y - 223),
+          w: 180,
+          h: 226,
+          placement: 'gus_couch',
+          isSeated: true,
+        }
+      : {
+          x: Math.round(gp.x - 88),
+          y: Math.round(gp.y - 204),
+          w: 176,
+          h: 210,
+          placement: 'gus_table',
+          isSeated: false,
+        };
+
+  const nb = p('notebook');
+  const pie = p('pie');
+  const fire = p('fireplace');
+  const clk = p('wall_clock');
+  const clkR = (clk.radius || 44) + 10;
+
+  return {
+    gus: gusRect,
+    notebook: {
+      x: Math.round(nb.x - 53),
+      y: Math.round(nb.y - 87),
+      w: 108,
+      h: 90,
+      placement: 'notebook',
+    },
+    pie: {
+      x: Math.round(pie.x - 55),
+      y: Math.round(pie.y - 73),
+      w: 110,
+      h: 79,
+      placement: 'pie',
+    },
+    fireplace: {
+      x: Math.round(fire.x - 84),
+      y: Math.round(fire.y - 124),
+      w: 168,
+      h: 136,
+      placement: 'fireplace',
+    },
+    clock: {
+      x: Math.round(clk.x - clkR),
+      y: Math.round(clk.y - clkR),
+      w: clkR * 2,
+      h: clkR * 2,
+      placement: 'wall_clock',
+    },
+    // Main dining table feast centerpiece (turkey, mashed potatoes, candles, settings),
+    // kept clear of pie (top-left) and standing Gus (right) so clicks never collide.
+    table: {
+      x: 410,
+      y: 392,
+      w: 268,
+      h: 174,
+      placement: 'table',
+    },
+  };
+}
+
+/**
+ * Pure anchor point right above Uncle Gus's head in room coordinates (1376x768)
+ * for positioning the pixel-art speech bubble.
+ */
+export function getGusHeadAnchor(state = {}, atlas = DEFAULT_ATLAS) {
+  const gusAnim = selectGusAnimation(state);
+  const placement = gusAnim.placement === 'gus_couch' ? 'gus_couch' : 'gus_table';
+  const p =
+    atlas?.room?.placements?.[placement] ||
+    DEFAULT_ATLAS.room.placements[placement];
+
+  if (placement === 'gus_couch') {
+    return {
+      x: Math.round(p.x),
+      y: Math.round(p.y - 232),
+      placement,
+      isSeated: true,
+    };
+  }
+  return {
+    x: Math.round(p.x),
+    y: Math.round(p.y - 214),
+    placement,
+    isSeated: false,
+  };
+}
+
 /**
  * Create the interactive 2.5D Pixel-Art Thanksgiving Room controller bound to `<canvas id="room-canvas">`.
  */
@@ -329,6 +440,8 @@ export function createRoomRenderer({
   notebookIndicatorEl = null,
   pieStageIndicatorEl = null,
   onNotebookClick = null,
+  onAtlasLoad = null,
+  onEffectChange = null,
   spritesBaseUrl = 'assets/sprites',
 } = {}) {
   if (!canvas || typeof canvas.getContext !== 'function') {
@@ -336,6 +449,9 @@ export function createRoomRenderer({
       applyState() {},
       triggerVhsRewind() {},
       triggerMemoryRecall() {},
+      getAtlas: () => DEFAULT_ATLAS,
+      getHotspotRects: () => getRoomHotspotRects({}, DEFAULT_ATLAS),
+      getGusHeadAnchor: () => getGusHeadAnchor({}, DEFAULT_ATLAS),
       destroy() {},
     };
   }
@@ -353,6 +469,8 @@ export function createRoomRenderer({
   let stateAppliedMs = Date.now();
   let prevRollbackSnap = null;
   let prevMemorySnap = null;
+  let lastEffectRewinding = false;
+  let lastEffectNotebook = false;
 
   // Prop history ring buffer for backward replay during VHS rewind (per docs/08)
   const propHistory = [];
@@ -396,8 +514,11 @@ export function createRoomRenderer({
     fetch(`${spritesBaseUrl}/atlas.json`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data && data.room && data.sheets) {
+        if (!isDestroyed && data && data.room && data.sheets) {
           atlas = data;
+          if (typeof onAtlasLoad === 'function') {
+            try { onAtlasLoad(atlas); } catch {}
+          }
         }
       })
       .catch(() => {});
@@ -651,10 +772,24 @@ export function createRoomRenderer({
       vhsOverlayEl.classList.remove('is-rewinding');
     }
 
+    if (canvas.classList && typeof canvas.classList.toggle === 'function') {
+      canvas.classList.toggle('is-rewinding', isRewinding);
+    }
+
     if (notebookIndicatorEl && !notebookIndicatorEl.hidden && nowMs >= notebookRecallUntilMs) {
       notebookIndicatorEl.classList.remove('is-glowing');
       if (currentState?.mood !== 'SHOOK') {
         notebookIndicatorEl.hidden = true;
+      }
+    }
+
+    if (isRewinding !== lastEffectRewinding || isNotebookGlowing !== lastEffectNotebook) {
+      lastEffectRewinding = isRewinding;
+      lastEffectNotebook = isNotebookGlowing;
+      if (typeof onEffectChange === 'function') {
+        try {
+          onEffectChange({ isRewinding, isNotebookGlowing, notebookReasonLabel });
+        } catch {}
       }
     }
 
@@ -758,6 +893,9 @@ export function createRoomRenderer({
     applyState,
     triggerVhsRewind,
     triggerMemoryRecall,
+    getAtlas: () => atlas,
+    getHotspotRects: () => getRoomHotspotRects(currentState || {}, atlas),
+    getGusHeadAnchor: () => getGusHeadAnchor(currentState || {}, atlas),
     getStateSummary() {
       return {
         gusAnim,
