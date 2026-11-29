@@ -1,0 +1,90 @@
+/* web/styles/base.css — M4B shared tokens + reset (owned by the manager).
+   Worker A (scene/scene.css) and Worker B (panels/panels.css) use these tokens and
+   never redefine them. No webfonts (the Sprite serves no font files). */
+
+:root {
+  /* palette: warm candle-lit Thanksgiving */
+  --c-night: #1b120c;
+  --c-wood-dark: #3a2416;
+  --c-wood: #5a3a22;
+  --c-leather: #6b3a22;
+  --c-leather-dark: #42210f;
+  --c-parchment: #f3e2bf;
+  --c-parchment-dark: #e2c995;
+  --c-ink: #3b2a1d;
+  --c-ink-soft: #6b5440;
+  --c-gold: #e0a84a;
+  --c-gold-bright: #ffd86b;
+  --c-ember: #d8642a;
+  --c-cranberry: #9c2a2a;
+  --c-sage: #6f8f4e;
+  --c-frost: #9fb7d9;
+  --c-vhs: #8a5cff;
+
+  /* pixel scale: borders and steps are multiples of this */
+  --px: 4px;
+
+  --font-ui: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  --font-book: Georgia, 'Times New Roman', serif;
+
+  /* layering — mirrors Z in web/app/contract.js */
+  --z-scene: 0;
+  --z-hotspot: 10;
+  --z-hud: 20;
+  --z-bubble: 30;
+  --z-book: 100;
+  --z-vhs: 200;
+  --z-toast: 300;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--c-night);
+  color: var(--c-parchment);
+  font-family: var(--font-ui);
+  overflow: hidden;            /* the room is the viewport; overlays scroll inside themselves */
+  overscroll-behavior: none;
+}
+
+.app, .scene-root {
+  position: fixed;
+  inset: 0;
+}
+
+.panel-root {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-book);
+  pointer-events: none;        /* Worker B enables pointer events on its overlay only */
+}
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px; height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+:focus-visible {
+  outline: calc(var(--px) / 2) solid var(--c-gold-bright);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

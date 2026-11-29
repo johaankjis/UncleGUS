@@ -1,39 +1,26 @@
-// web/main.js
-// Application entrypoint for Uncle Gus (Leftovers) M1 Frontend.
-// Orchestrates GET /api/history, GET /api/state polling per contract rules,
-// POST /api/chat submission, visibility/idle/wake listeners, and ?mock=1 toolbar.
+// web/main.js — M4B app shell (owned by the manager).
+// Polling, chat, idle/drowsy and mock plumbing. Owns no DOM except the two mount
+// points; the room (web/scene/**) and the book overlays (web/panels/**) render
+// everything through the contract in web/app/contract.js.
 
 import { createApiClient, formatApiErrorDetail } from './api.js';
 import { decidePollAction, evaluateRequestOutcome } from './scheduler.js';
-import { MOODS, validateChatMessage } from './state_view.js';
-import { createRoomRenderer } from './room.js';
-import {
-  getDomRefs,
-  renderState,
-  renderConnectionAndPollStatus,
-  renderChatHistory,
-  appendChatMessage,
-  setChatSendingState,
-  setChatError,
-  updateCharCounter,
-} from './ui.js';
+import { MOODS, mapStateToViewModel, normalizeChatMessage, validateChatMessage } from './state_view.js';
+import { createAppStore, createPanelController, PANEL_IDS } from './app/contract.js';
+import { createScene } from './scene/scene.js';
+import { createPanels } from './panels/panels.js';
 
-export function startApp() {
-  const refs = getDomRefs(document);
+const WAKE_POLL_THROTTLE_MS = 5000;
+
+function isoNow() {
+  return new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+}
+
+export function startApp(doc = document) {
   const api = createApiClient();
-  const room = createRoomRenderer({
-    canvas: refs.roomCanvas,
-    vhsOverlayEl: refs.vhsRewindOverlay,
-    notebookIndicatorEl: refs.notebookRecallIndicator,
-    pieStageIndicatorEl: refs.pieStageIndicator,
-    onNotebookClick: () => {
-      if (refs.memoryCard && typeof refs.memoryCard.scrollIntoView === 'function') {
-        refs.memoryCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        refs.memoryCard.classList.add('is-highlighted');
-        setTimeout(() => refs.memoryCard.classList.remove('is-highlighted'), 1600);
-      }
-    },
-  });
+  const store = createAppStore({ mapViewModel: mapStateToViewModel });
+  const panels = createPanelController();
+  store._setConnection({ isMock: Boolean(api.isMock) });
 
   let currentMood = 'CONTENT';
   let drowsyPaused = false;
@@ -43,14 +30,13 @@ export function startApp() {
   let consecutiveFailures = 0;
   let pollTimerId = null;
   let isPollingInFlight = false;
-  let isSendingChat = false;
+  let lastWakePollAt = 0;
+  let history = [];
+  let msgCounter = 0;
 
-  // Show mock toolbar if running with ?mock=1
-  if (api.isMock && refs.mockToolbar) {
-    refs.mockToolbar.hidden = false;
-    setupMockToolbar(refs, api, room, () => {
-      recordUserInput({ triggerImmediatePoll: true });
-    });
+  function setHistory(next) {
+    history = next;
+    store._setHistory(history);
   }
 
   function clearScheduledPoll() {
@@ -61,123 +47,76 @@ export function startApp() {
   }
 
   function getPollDecision() {
-    const idleMs = Math.max(0, Date.now() - lastInputAt);
     return decidePollAction({
-      isHidden: Boolean(document.hidden),
+      isHidden: Boolean(doc.hidden),
       mood: currentMood,
       drowsyPaused,
-      idleMs,
+      idleMs: Math.max(0, Date.now() - lastInputAt),
       consecutiveFailures,
     });
+  }
+
+  function applyOutcome(outcome) {
+    connectionState = outcome.connectionState;
+    consecutiveFailures = outcome.consecutiveFailures;
+    statusLabel = outcome.statusLabel;
   }
 
   function updateStatusAndScheduleNext() {
     clearScheduledPoll();
     const decision = getPollDecision();
-
-    renderConnectionAndPollStatus(refs, {
-      connectionState,
-      statusLabel,
-      pollDecision: decision,
-      isMock: api.isMock,
-    });
-
+    store._setConnection({ state: connectionState, label: statusLabel, pollMode: decision.mode || null });
     if (decision.shouldPoll && typeof decision.delayMs === 'number') {
-      pollTimerId = setTimeout(() => {
-        pollStateOnce();
-      }, decision.delayMs);
+      pollTimerId = setTimeout(pollStateOnce, decision.delayMs);
     }
+  }
+
+  function applyIncomingState(state) {
+    if (!state || typeof state !== 'object') return;
+    store._setState(state);
+    const vm = store.getViewModel();
+    currentMood = vm ? vm.mood : currentMood;
+    // Contract (M1): DROWSY stops polling until the user wakes Gus.
+    drowsyPaused = currentMood === 'DROWSY';
   }
 
   async function pollStateOnce() {
     if (isPollingInFlight) return;
-    // Check if we shouldn't poll right now (e.g. tab became hidden)
-    const preDecision = getPollDecision();
-    if (!preDecision.shouldPoll) {
+    if (!getPollDecision().shouldPoll) {
       updateStatusAndScheduleNext();
       return;
     }
-
     isPollingInFlight = true;
     const startMs = Date.now();
-
     try {
       const state = await api.getState();
-      const elapsedMs = Date.now() - startMs;
-
-      const outcome = evaluateRequestOutcome({
+      applyOutcome(evaluateRequestOutcome({
         previousConnectionState: connectionState,
         previousFailures: consecutiveFailures,
         ok: true,
-        elapsedMs,
-      });
-
-      connectionState = outcome.connectionState;
-      consecutiveFailures = outcome.consecutiveFailures;
-      statusLabel = outcome.statusLabel;
-
+        elapsedMs: Date.now() - startMs,
+      }));
       applyIncomingState(state);
     } catch {
-      const elapsedMs = Date.now() - startMs;
-      const outcome = evaluateRequestOutcome({
+      applyOutcome(evaluateRequestOutcome({
         previousConnectionState: connectionState,
         previousFailures: consecutiveFailures,
         ok: false,
-        elapsedMs,
-      });
-
-      connectionState = outcome.connectionState;
-      consecutiveFailures = outcome.consecutiveFailures;
-      statusLabel = outcome.statusLabel;
+        elapsedMs: Date.now() - startMs,
+      }));
     } finally {
       isPollingInFlight = false;
       updateStatusAndScheduleNext();
     }
   }
 
-  function applyIncomingState(state) {
-    if (!state || typeof state !== 'object') return;
-    const vm = renderState(refs, state);
-    room.applyState(state);
-    currentMood = vm.mood;
-
-    // Contract: Mood DROWSY => stop polling, show "Zzz, click to wake"; a click or keypress resumes.
-    if (currentMood === 'DROWSY') {
-      drowsyPaused = true;
-    } else {
-      drowsyPaused = false;
-    }
-  }
-
-  async function loadInitialHistory() {
-    try {
-      const data = await api.getHistory();
-      const messages = Array.isArray(data?.messages) ? data.messages : [];
-      renderChatHistory(refs, messages);
-    } catch {
-      // If history fetch fails initially, keep empty state; state polling handles connection status
-      renderChatHistory(refs, []);
-    }
-  }
-
-  // While the backend still says DROWSY, input re-polls at most this often.
-  const WAKE_POLL_THROTTLE_MS = 5000;
-  let lastWakePollAt = 0;
-
-  function recordUserInput({ triggerImmediatePoll = false } = {}) {
-    const prevDecision = getPollDecision();
+  function recordInput({ triggerImmediatePoll = false } = {}) {
+    const prev = getPollDecision();
     lastInputAt = Date.now();
-
-    const wasPausedForWake =
-      drowsyPaused ||
-      prevDecision.mode === 'drowsy_paused' ||
-      prevDecision.mode === 'idle_stopped' ||
-      prevDecision.mode === 'idle_slow';
-
+    const wasPaused = drowsyPaused || ['drowsy_paused', 'idle_stopped', 'idle_slow'].includes(prev.mode);
     const now = Date.now();
     const throttled = !triggerImmediatePoll && now - lastWakePollAt < WAKE_POLL_THROTTLE_MS;
-    if ((triggerImmediatePoll || wasPausedForWake) && !throttled) {
-      // Only un-pause when we actually poll; a throttled input leaves the DROWSY pause intact.
+    if ((triggerImmediatePoll || wasPaused) && !throttled) {
       drowsyPaused = false;
       lastWakePollAt = now;
       clearScheduledPoll();
@@ -185,283 +124,145 @@ export function startApp() {
     }
   }
 
-  // Handle chat submission
-  async function handleChatSubmit(event) {
-    if (event) event.preventDefault();
-    if (isSendingChat) return; // Disable double-send
-
-    recordUserInput({ triggerImmediatePoll: false });
-    setChatError(refs, null);
-
-    const rawText = refs.chatInput.value;
-    const validation = validateChatMessage(rawText);
-    if (!validation.valid) {
-      setChatError(refs, validation.error);
-      refs.chatInput.focus();
-      return;
+  async function loadInitialHistory() {
+    try {
+      const data = await api.getHistory();
+      const messages = Array.isArray(data?.messages) ? data.messages : [];
+      setHistory(messages.map((m, i) => normalizeChatMessage(m, i)));
+    } catch {
+      setHistory([]);
     }
+  }
 
-    isSendingChat = true;
-    setChatSendingState(refs, true);
+  async function sendChat(rawText) {
+    if (store.isSending()) return { ok: false, error: 'Uncle Gus is still answering.', text: rawText };
+    recordInput();
+    const validation = validateChatMessage(rawText);
+    if (!validation.valid) return { ok: false, error: validation.error, text: rawText ?? '' };
 
-    const nowIso = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-    const pendingUserEl = appendChatMessage(refs, {
-      role: 'user',
-      text: validation.trimmed,
-      ts: nowIso,
-      mood: currentMood,
-      source: null,
-    });
-
-    refs.chatInput.value = '';
-    updateCharCounter(refs, '');
-
+    store._setSending(true);
+    const pending = {
+      ...normalizeChatMessage({ role: 'user', text: validation.trimmed, ts: isoNow(), mood: currentMood }, msgCounter),
+      id: `pending-${++msgCounter}`,
+      pending: true,
+    };
+    setHistory([...history, pending]);
     const startMs = Date.now();
     try {
       const response = await api.sendChat({ message: validation.trimmed });
-      // A slow chat is the LLM thinking, not the Sprite waking: don't dim for latency.
-      const elapsedMs = 0;
-
-      const outcome = evaluateRequestOutcome({
+      // A slow chat is the brain thinking, not the Sprite waking: don't dim for latency.
+      applyOutcome(evaluateRequestOutcome({
         previousConnectionState: connectionState,
         previousFailures: consecutiveFailures,
         ok: true,
-        elapsedMs,
-      });
-      connectionState = outcome.connectionState;
-      consecutiveFailures = outcome.consecutiveFailures;
-      statusLabel = outcome.statusLabel;
-
-      const replyMood = response?.mood || response?.state?.mood || currentMood;
-      const replySource = response?.source === 'llm' ? 'llm' : 'canned';
-      const replyText = typeof response?.reply === 'string' && response.reply.trim()
-        ? response.reply.trim()
-        : 'Pass the gravy.';
-
-      appendChatMessage(
-        refs,
-        {
-          role: 'gus',
-          text: replyText,
-          ts: response?.state?.server_time || new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
-          mood: replyMood,
-          source: replySource,
-        },
-        { announce: true }
-      );
-
-      if (response?.state) {
-        applyIncomingState(response.state);
-      }
+        elapsedMs: 0,
+      }));
+      const replyText = typeof response?.reply === 'string' && response.reply.trim() ? response.reply.trim() : 'Pass the gravy.';
+      const reply = normalizeChatMessage({
+        role: 'gus',
+        text: replyText,
+        ts: response?.state?.server_time || isoNow(),
+        mood: response?.mood || response?.state?.mood || currentMood,
+        source: response?.source === 'llm' ? 'llm' : 'canned',
+      }, ++msgCounter);
+      setHistory([...history.map((m) => (m.id === pending.id ? { ...m, pending: false } : m)), reply]);
+      if (response?.state) applyIncomingState(response.state);
+      return { ok: true, reply };
     } catch (err) {
-      // Withdraw the optimistic bubble; the text goes back in the box for a retry.
-      if (pendingUserEl && pendingUserEl.remove) pendingUserEl.remove();
-      if (refs.chatMessages.children.length === 0) renderChatHistory(refs, []);
-      refs.chatInput.value = validation.trimmed;
-      updateCharCounter(refs, validation.trimmed);
+      setHistory(history.filter((m) => m.id !== pending.id));
+      let error;
       if (err && err.status === 422) {
-        const msg = formatApiErrorDetail(
-          err.body,
-          'Uncle Gus could not make sense of that message (422 Unprocessable Entity).'
-        );
-        setChatError(refs, `422 Validation Error: ${msg}`);
+        error = `422 Validation Error: ${formatApiErrorDetail(err.body, 'Uncle Gus could not make sense of that message.')}`;
       } else {
-        setChatError(
-          refs,
-          'Network hiccup reaching Uncle Gus on the Sprite. Your message is back in the box so you can try again.'
-        );
-        const elapsedMs = Date.now() - startMs;
-        const outcome = evaluateRequestOutcome({
+        error = 'Network hiccup reaching Uncle Gus on the Sprite. Your message is back in the box so you can try again.';
+        applyOutcome(evaluateRequestOutcome({
           previousConnectionState: connectionState,
           previousFailures: consecutiveFailures,
           ok: false,
-          elapsedMs,
-        });
-        connectionState = outcome.connectionState;
-        consecutiveFailures = outcome.consecutiveFailures;
-        statusLabel = outcome.statusLabel;
+          elapsedMs: Date.now() - startMs,
+        }));
       }
+      return { ok: false, error, text: validation.trimmed };
     } finally {
-      isSendingChat = false;
-      setChatSendingState(refs, false);
-      refs.chatInput.focus();
+      store._setSending(false);
       updateStatusAndScheduleNext();
     }
   }
 
-  // Event Listeners
-  refs.chatForm.addEventListener('submit', handleChatSubmit);
+  function wake() {
+    if (api.isMock && currentMood === 'DROWSY' && typeof api.setMood === 'function') api.setMood('GROGGY');
+    recordInput({ triggerImmediatePoll: true });
+  }
 
-  // Enter to send (Shift+Enter inserts newline)
-  refs.chatInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      handleChatSubmit(e);
+  const mock = api.isMock
+    ? {
+        moods: MOODS,
+        setMood(mood) {
+          api.setMood?.(mood);
+          recordInput({ triggerImmediatePoll: true });
+        },
+        cycleStomach() {
+          api.cycleStomach?.();
+          recordInput({ triggerImmediatePoll: true });
+        },
+        recallMemory() {
+          api.recallMemory?.();
+          store._fx('recall', 'mock');
+          recordInput({ triggerImmediatePoll: true });
+        },
+        triggerRollback() {
+          api.triggerRollback?.();
+          store._fx('rewind', 'mock');
+          store._fx('recall', 'mock_rollback');
+          recordInput({ triggerImmediatePoll: true });
+        },
+      }
+    : null;
+
+  const actions = { sendChat, wake, recordInput: () => recordInput(), mock };
+
+  const sceneRoot = doc.getElementById('scene-root');
+  const panelRoot = doc.getElementById('panel-root');
+  createScene({ root: sceneRoot, store, panels, actions });
+  createPanels({ root: panelRoot, store, panels, actions });
+
+  // Global input: idle timer + wake from DROWSY / idle pause.
+  window.addEventListener('click', () => recordInput(), { passive: true });
+  window.addEventListener('keydown', (e) => {
+    recordInput();
+    if (e.key === 'Escape' && panels.getOpen()) {
+      panels.close();
+      return;
     }
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (!mock) return;
+    const key = e.key.toLowerCase();
+    if (key >= '1' && key <= '6') mock.setMood(MOODS[Number(key) - 1]);
+    else if (key === '0') mock.setMood('AUTO');
+    else if (key === 'p') mock.cycleStomach();
+    else if (key === 'm') mock.recallMemory();
+    else if (key === 'r') mock.triggerRollback();
   });
 
-  refs.chatInput.addEventListener('input', () => {
-    updateCharCounter(refs, refs.chatInput.value);
-    if (!refs.chatError.hidden) {
-      setChatError(refs, null);
-    }
-  });
-
-  // Quick prompt chips
-  document.querySelectorAll('.prompt-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      if (isSendingChat) return;
-      const prompt = chip.getAttribute('data-prompt') || '';
-      refs.chatInput.value = prompt;
-      updateCharCounter(refs, prompt);
-      handleChatSubmit();
-    });
-  });
-
-  // Wake banner click
-  refs.wakeGusBanner.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (api.isMock && currentMood === 'DROWSY' && typeof api.setMood === 'function') {
-      api.setMood('GROGGY');
-    }
-    recordUserInput({ triggerImmediatePoll: true });
-  });
-
-  // Global click or keypress wakes from DROWSY or 5-min idle pause and resets idle timer
-  window.addEventListener(
-    'click',
-    () => {
-      recordUserInput({ triggerImmediatePoll: false });
-    },
-    { passive: true }
-  );
-
-  window.addEventListener(
-    'keydown',
-    () => {
-      recordUserInput({ triggerImmediatePoll: false });
-    },
-    { passive: true }
-  );
-
-  // Visibility change: stop when hidden, resume on visible
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      updateStatusAndScheduleNext();
-    } else {
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.hidden) updateStatusAndScheduleNext();
+    else {
       clearScheduledPoll();
       pollStateOnce();
     }
   });
 
-  // Kick off initial load
-  updateCharCounter(refs, '');
   loadInitialHistory();
   pollStateOnce();
-}
 
-function setupMockToolbar(refs, api, room, onMoodSelect) {
-  const buttons = refs.mockToolbar.querySelectorAll('.mock-mood-btn');
-
-  function activateMoodButton(targetMood) {
-    buttons.forEach((b) => {
-      b.classList.toggle('is-active', b.getAttribute('data-mock-mood') === targetMood);
-    });
-  }
-
-  buttons.forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const targetMood = btn.getAttribute('data-mock-mood') || 'AUTO';
-      activateMoodButton(targetMood);
-      if (typeof api.setMood === 'function') {
-        api.setMood(targetMood);
-      }
-      onMoodSelect();
-    });
-  });
-
-  if (refs.mockPieBtn) {
-    refs.mockPieBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (typeof api.cycleStomach === 'function') {
-        api.cycleStomach();
-      }
-      onMoodSelect();
-    });
-  }
-
-  if (refs.mockMemoryBtn) {
-    refs.mockMemoryBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (typeof api.recallMemory === 'function') {
-        api.recallMemory();
-      }
-      room.triggerMemoryRecall('mock_button');
-      onMoodSelect();
-    });
-  }
-
-  if (refs.mockRollbackBtn) {
-    refs.mockRollbackBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (typeof api.triggerRollback === 'function') {
-        api.triggerRollback();
-      }
-      activateMoodButton('SHOOK');
-      room.triggerVhsRewind();
-      room.triggerMemoryRecall('mock_rollback');
-      onMoodSelect();
-    });
-  }
-
-  // Keyboard shortcuts in mock mode when not typing in chat input
-  window.addEventListener('keydown', (e) => {
-    const tag = e.target?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-
-    const key = e.key.toLowerCase();
-    if (key >= '1' && key <= '6') {
-      const mood = MOODS[Number(key) - 1];
-      if (mood && typeof api.setMood === 'function') {
-        api.setMood(mood);
-        activateMoodButton(mood);
-        onMoodSelect();
-      }
-    } else if (key === '0') {
-      if (typeof api.setMood === 'function') {
-        api.setMood('AUTO');
-        activateMoodButton('AUTO');
-        onMoodSelect();
-      }
-    } else if (key === 'p') {
-      if (typeof api.cycleStomach === 'function') {
-        api.cycleStomach();
-        onMoodSelect();
-      }
-    } else if (key === 'm') {
-      if (typeof api.recallMemory === 'function') {
-        api.recallMemory();
-      }
-      room.triggerMemoryRecall('hotkey_m');
-      onMoodSelect();
-    } else if (key === 'r') {
-      if (typeof api.triggerRollback === 'function') {
-        api.triggerRollback();
-      }
-      activateMoodButton('SHOOK');
-      room.triggerVhsRewind();
-      room.triggerMemoryRecall('hotkey_r');
-      onMoodSelect();
-    }
-  });
+  const app = { store, panels, actions, PANEL_IDS };
+  if (typeof window !== 'undefined') window.__gus = app; // debugging + browser checks
+  return app;
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', startApp);
-  } else {
-    startApp();
-  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => startApp());
+  else startApp();
 }

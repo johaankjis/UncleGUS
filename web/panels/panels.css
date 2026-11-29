@@ -1,0 +1,2 @@
+/* web/panels/panels.css — PLACEHOLDER (manager). Worker B replaces this file. */
+.panel-placeholder { pointer-events: auto; position: fixed; inset: 15% 20%; background: var(--c-parchment); color: var(--c-ink); padding: 16px; }
