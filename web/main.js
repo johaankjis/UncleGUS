@@ -5,7 +5,8 @@
 
 import { createApiClient, formatApiErrorDetail } from './api.js';
 import { decidePollAction, evaluateRequestOutcome } from './scheduler.js';
-import { validateChatMessage } from './state_view.js';
+import { MOODS, validateChatMessage } from './state_view.js';
+import { createRoomRenderer } from './room.js';
 import {
   getDomRefs,
   renderState,
@@ -20,6 +21,19 @@ import {
 export function startApp() {
   const refs = getDomRefs(document);
   const api = createApiClient();
+  const room = createRoomRenderer({
+    canvas: refs.roomCanvas,
+    vhsOverlayEl: refs.vhsRewindOverlay,
+    notebookIndicatorEl: refs.notebookRecallIndicator,
+    pieStageIndicatorEl: refs.pieStageIndicator,
+    onNotebookClick: () => {
+      if (refs.memoryCard && typeof refs.memoryCard.scrollIntoView === 'function') {
+        refs.memoryCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        refs.memoryCard.classList.add('is-highlighted');
+        setTimeout(() => refs.memoryCard.classList.remove('is-highlighted'), 1600);
+      }
+    },
+  });
 
   let currentMood = 'CONTENT';
   let drowsyPaused = false;
@@ -34,7 +48,7 @@ export function startApp() {
   // Show mock toolbar if running with ?mock=1
   if (api.isMock && refs.mockToolbar) {
     refs.mockToolbar.hidden = false;
-    setupMockToolbar(refs, api, () => {
+    setupMockToolbar(refs, api, room, () => {
       recordUserInput({ triggerImmediatePoll: true });
     });
   }
@@ -124,6 +138,7 @@ export function startApp() {
   function applyIncomingState(state) {
     if (!state || typeof state !== 'object') return;
     const vm = renderState(refs, state);
+    room.applyState(state);
     currentMood = vm.mood;
 
     // Contract: Mood DROWSY => stop polling, show "Zzz, click to wake"; a click or keypress resumes.
@@ -345,19 +360,101 @@ export function startApp() {
   pollStateOnce();
 }
 
-function setupMockToolbar(refs, api, onMoodSelect) {
+function setupMockToolbar(refs, api, room, onMoodSelect) {
   const buttons = refs.mockToolbar.querySelectorAll('.mock-mood-btn');
+
+  function activateMoodButton(targetMood) {
+    buttons.forEach((b) => {
+      b.classList.toggle('is-active', b.getAttribute('data-mock-mood') === targetMood);
+    });
+  }
+
   buttons.forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const targetMood = btn.getAttribute('data-mock-mood') || 'AUTO';
-      buttons.forEach((b) => b.classList.remove('is-active'));
-      btn.classList.add('is-active');
+      activateMoodButton(targetMood);
       if (typeof api.setMood === 'function') {
         api.setMood(targetMood);
       }
       onMoodSelect();
     });
+  });
+
+  if (refs.mockPieBtn) {
+    refs.mockPieBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (typeof api.cycleStomach === 'function') {
+        api.cycleStomach();
+      }
+      onMoodSelect();
+    });
+  }
+
+  if (refs.mockMemoryBtn) {
+    refs.mockMemoryBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (typeof api.recallMemory === 'function') {
+        api.recallMemory();
+      }
+      room.triggerMemoryRecall('mock_button');
+      onMoodSelect();
+    });
+  }
+
+  if (refs.mockRollbackBtn) {
+    refs.mockRollbackBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (typeof api.triggerRollback === 'function') {
+        api.triggerRollback();
+      }
+      activateMoodButton('SHOOK');
+      room.triggerVhsRewind();
+      room.triggerMemoryRecall('mock_rollback');
+      onMoodSelect();
+    });
+  }
+
+  // Keyboard shortcuts in mock mode when not typing in chat input
+  window.addEventListener('keydown', (e) => {
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    const key = e.key.toLowerCase();
+    if (key >= '1' && key <= '6') {
+      const mood = MOODS[Number(key) - 1];
+      if (mood && typeof api.setMood === 'function') {
+        api.setMood(mood);
+        activateMoodButton(mood);
+        onMoodSelect();
+      }
+    } else if (key === '0') {
+      if (typeof api.setMood === 'function') {
+        api.setMood('AUTO');
+        activateMoodButton('AUTO');
+        onMoodSelect();
+      }
+    } else if (key === 'p') {
+      if (typeof api.cycleStomach === 'function') {
+        api.cycleStomach();
+        onMoodSelect();
+      }
+    } else if (key === 'm') {
+      if (typeof api.recallMemory === 'function') {
+        api.recallMemory();
+      }
+      room.triggerMemoryRecall('hotkey_m');
+      onMoodSelect();
+    } else if (key === 'r') {
+      if (typeof api.triggerRollback === 'function') {
+        api.triggerRollback();
+      }
+      activateMoodButton('SHOOK');
+      room.triggerVhsRewind();
+      room.triggerMemoryRecall('hotkey_r');
+      onMoodSelect();
+    }
   });
 }
 

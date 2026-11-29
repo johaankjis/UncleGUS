@@ -21,7 +21,7 @@ Read this first. It is the entry point for any coding agent (Claude Code, Codex,
 
 ## What we are building (one paragraph)
 
-Uncle Gus is a personal Thanksgiving planning agent that runs on a Fly.io Sprite. He treats the Sprite as his body (disk = stomach, CPU = temper, idle pause = food coma) and keeps his memory outside the body in Upstash Redis. When someone restores his Sprite to an old checkpoint, the disk goes back in time but his memory does not, so he notices what was erased, keeps the lessons, and refuses to repeat real world actions he already did (like sending the dinner invites twice). The core memory code ships as a small reusable library called **spritesoul**. A 3D dining room on the Sprite's public URL shows all of it.
+Uncle Gus is a personal Thanksgiving planning agent that runs on a Fly.io Sprite. He treats the Sprite as his body (disk = stomach, CPU = temper, idle pause = food coma) and keeps his memory outside the body in Upstash Redis. When someone restores his Sprite to an old checkpoint, the disk goes back in time but his memory does not, so he notices what was erased, keeps the lessons, and refuses to repeat real world actions he already did (like sending the dinner invites twice). The core memory code ships as a small reusable library called **spritesoul**. An animated 2.5D pixel-art Thanksgiving room on the Sprite's public URL shows all of it.
 
 Tagline: **Roll back the machine, not the memory.**
 
@@ -43,7 +43,7 @@ Tagline: **Roll back the machine, not the memory.**
 | `docs/05_GUS_BRAIN.md` | You touch prompts, persona, tools, the LLM call |
 | `docs/06_CONNECTORS.md` | You call any external API |
 | `docs/07_STATE_API.md` | You touch the HTTP API or the frontend contract |
-| `docs/08_SCENE_3D.md` | You touch the 3D dining room |
+| `docs/08_SCENE_3D.md` | You touch the 2.5D pixel-art Thanksgiving room |
 | `docs/09_FAMILY.md` | Stretch: other relative agents on other Sprites |
 | `docs/10_SPRITES_OPS.md` | You deploy, checkpoint, restore, or run demo controls |
 | `docs/11_DEMO_AND_SUBMISSION.md` | You prep the video or submit |
@@ -58,7 +58,7 @@ Tagline: **Roll back the machine, not the memory.**
           |
  [3] idempotent actions (invites never twice)  <- the "oh that's useful" moment
           |
- [4] 3D dining room                            <- what makes the video memorable
+ [4] 2.5D pixel-art Thanksgiving room          <- what makes the video memorable
           |
  [5] Pushover + thankful note + polish
           |
@@ -88,10 +88,12 @@ uncle-gus/
 │   ├── mailer.py          <- Resend
 │   └── config.py          <- env vars, thresholds
 ├── web/
-│   ├── index.html         <- 3D room + chat overlay
-│   ├── main.js            <- three.js scene, state polling
-│   └── models/            <- CC0 glTF assets (see docs/08)
+│   ├── index.html         <- 2.5D room stage + vitals & chat panels
+│   ├── main.js            <- state polling + room/UI orchestration
+│   ├── room.js            <- 2.5D Canvas pixel-art room renderer + VHS rewind
+│   └── assets/sprites/    <- optimized PNG sprite sheets + atlas.json
 ├── scripts/
+│   ├── art/extract_frames.py <- offline sprite extraction from source JPEGs
 │   ├── feed_gus.sh        <- fill the stomach (disk)
 │   ├── argue.sh           <- spike CPU
 │   └── demo_rollback.sh   <- checkpoint, act, restore
@@ -100,7 +102,7 @@ uncle-gus/
 
 ## Rules for agents
 
-1. **Python 3.11+, FastAPI, httpx.** No heavy frameworks. Frontend is plain HTML + ES modules + three.js from a CDN import map. No build step.
+1. **Python 3.11+, FastAPI, httpx.** No heavy frameworks. Frontend is plain HTML + ES modules + Canvas 2D pixel-art sprite sheets (`web/room.js` + `web/assets/sprites/`). No build step, no bundler, no CDN runtime deps.
 2. **One HTTP service on the Sprite**, port 8080 (the Sprite URL default). It serves both `/api/*` and the static `web/` folder.
 3. **Never put API keys in code or on the Sprite.** All external calls go through Sprites gateway URLs from env vars. See `docs/06_CONNECTORS.md`.
 4. **Every real world side effect goes through `spritesoul.once()`.** Emails, notifications that matter, anything the outside world remembers. No exceptions.
@@ -127,7 +129,7 @@ sprite-env services create gus --cmd python3 \
 * [ ] Chat with Gus at the public Sprite URL; his tone changes with disk and CPU
 * [ ] Checkpoint, have Gus write a note and send invites, restore: Gus detects the rollback, names what was lost, and refuses to resend invites
 * [ ] Lessons survive rollback and show up in his replies
-* [ ] 3D room reflects all states including the rewind effect
+* [ ] 2.5D pixel-art room reflects all states including the VHS rewind effect
 * [ ] Pushover buzzes on wake from food coma and on rollback detection
 * [ ] `spritesoul` has a README and works when imported by a second tiny agent
 * [ ] Video recorded, posted on X tagging @flydotio, form submitted

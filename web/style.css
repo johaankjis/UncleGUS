@@ -1390,3 +1390,257 @@ body[data-connection="getting_up"] .dining-room-layout {
   background: rgba(109, 40, 170, 0.35);
   color: #f0e2ff;
 }
+
+/* ---------- M4: 2.5D Pixel-Art Thanksgiving Room & VHS Rewind ---------- */
+.dining-room-layout {
+  grid-template-columns: minmax(360px, 590px) minmax(360px, 1fr);
+}
+
+.avatar-stage.room-stage {
+  padding: 0;
+  min-height: 0;
+  background: #1c1009;
+  position: relative;
+}
+
+.room-canvas-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1376 / 768;
+  background: #1c1009;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.room-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  cursor: pointer;
+}
+
+.room-stage .stage-footer {
+  border-radius: 0;
+  border-top: 1px solid rgba(220, 197, 161, 0.22);
+  padding: 0.42rem 0.75rem;
+  background: rgba(20, 11, 6, 0.88);
+}
+
+.room-prop-hud {
+  position: absolute;
+  bottom: 8px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.room-hud-pill {
+  background: rgba(24, 13, 7, 0.82);
+  color: #fdf5e6;
+  border: 1px solid rgba(217, 155, 38, 0.45);
+  border-radius: 999px;
+  padding: 0.16rem 0.58rem;
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.notebook-hud-pill.is-glowing {
+  background: rgba(120, 68, 12, 0.92);
+  color: #fff6c8;
+  border-color: #ffd86b;
+  box-shadow: 0 0 12px rgba(255, 210, 85, 0.75);
+  animation: notebookPulse 0.9s ease-in-out infinite;
+}
+
+@keyframes notebookPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.05); }
+}
+
+/* VHS Checkpoint Rewind Overlay */
+.vhs-rewind-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 0.75rem 0.95rem;
+  background: rgba(58, 16, 96, 0.24);
+  font-family: var(--font-mono);
+  color: #f8f2ff;
+  text-shadow: 2px 0 0 rgba(255, 30, 100, 0.85), -2px 0 0 rgba(0, 240, 255, 0.85);
+  overflow: hidden;
+}
+
+.vhs-scanlines {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    0deg,
+    rgba(0, 0, 0, 0.34) 0px,
+    rgba(0, 0, 0, 0.34) 2px,
+    transparent 2px,
+    transparent 4px
+  );
+  pointer-events: none;
+}
+
+.vhs-tracking-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 24px;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.32) 45%,
+    rgba(190, 120, 255, 0.42) 55%,
+    transparent 100%
+  );
+  animation: vhsTrackingSweep 0.65s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes vhsTrackingSweep {
+  0% { top: 100%; }
+  100% { top: -30px; }
+}
+
+.vhs-osd-top {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.vhs-osd-play {
+  background: rgba(18, 6, 34, 0.85);
+  border: 1px solid #e9d5ff;
+  padding: 0.22rem 0.65rem;
+  border-radius: 4px;
+  font-size: 0.9rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  animation: vhsBlink 0.45s steps(2, start) infinite;
+}
+
+.vhs-osd-time {
+  background: rgba(18, 6, 34, 0.78);
+  padding: 0.18rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.vhs-osd-bottom {
+  position: relative;
+  z-index: 2;
+  align-self: center;
+  background: rgba(18, 6, 34, 0.88);
+  border: 1px solid #d8b4fe;
+  padding: 0.3rem 0.8rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+@keyframes vhsBlink {
+  to { opacity: 0.35; }
+}
+
+.avatar-stage.room-stage:has(.vhs-rewind-overlay.is-rewinding:not([hidden])) .room-canvas {
+  filter: contrast(1.18) saturate(1.25) hue-rotate(-10deg);
+  animation: vhsCanvasJitter 0.18s steps(2, end) infinite;
+}
+
+@keyframes vhsCanvasJitter {
+  0% { transform: translate(0, 0); }
+  50% { transform: translate(-2px, 1px); }
+  100% { transform: translate(2px, -1px); }
+}
+
+/* Mock toolbar action buttons */
+.mock-divider {
+  color: rgba(220, 197, 161, 0.45);
+  padding: 0 0.15rem;
+  user-select: none;
+}
+
+.mock-action-btn {
+  background: rgba(58, 35, 21, 0.85);
+  color: #fff8eb;
+  border: 1px solid var(--accent-gold);
+  border-radius: var(--radius-sm);
+  padding: 0.25rem 0.58rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.mock-action-btn:hover {
+  background: rgba(217, 155, 38, 0.35);
+}
+
+.mock-action-rewind {
+  background: rgba(109, 40, 170, 0.65);
+  border-color: #d8b4fe;
+}
+
+.mock-action-rewind:hover {
+  background: rgba(139, 61, 255, 0.82);
+}
+
+.mock-hint code {
+  background: rgba(0, 0, 0, 0.35);
+  padding: 0.08rem 0.32rem;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  color: #ffe8a3;
+}
+
+.memory-card.is-highlighted {
+  box-shadow: 0 0 0 3px var(--accent-gold), var(--shadow-card);
+  transition: box-shadow 0.25s ease;
+}
+
+@media (max-width: 960px) {
+  .dining-room-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Respect prefers-reduced-motion: tone down VHS jitter, tracking sweep, and rapid blinks */
+@media (prefers-reduced-motion: reduce) {
+  .vhs-tracking-bar,
+  .vhs-osd-play,
+  .notebook-hud-pill.is-glowing,
+  .avatar-stage.room-stage:has(.vhs-rewind-overlay.is-rewinding:not([hidden])) .room-canvas {
+    animation: none !important;
+    transform: none !important;
+  }
+  .vhs-rewind-overlay {
+    text-shadow: none;
+    background: rgba(58, 16, 96, 0.38);
+  }
+}
+

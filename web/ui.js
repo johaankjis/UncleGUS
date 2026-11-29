@@ -64,6 +64,14 @@ export function getDomRefs(doc = document) {
     memoryBoot: doc.getElementById('memory-boot'),
     memoryBackend: doc.getElementById('memory-backend'),
     lessonsList: doc.getElementById('lessons-list'),
+    memoryCard: doc.getElementById('memory-card'),
+    roomCanvas: doc.getElementById('room-canvas'),
+    vhsRewindOverlay: doc.getElementById('vhs-rewind-overlay'),
+    pieStageIndicator: doc.getElementById('pie-stage-indicator'),
+    notebookRecallIndicator: doc.getElementById('notebook-recall-indicator'),
+    mockPieBtn: doc.getElementById('mock-pie-btn'),
+    mockMemoryBtn: doc.getElementById('mock-memory-btn'),
+    mockRollbackBtn: doc.getElementById('mock-rollback-btn'),
   };
 }
 
