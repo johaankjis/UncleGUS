@@ -34,14 +34,16 @@ Each new or replaced sheet lists `frames[i].rect`, `frames[i].anchor` (the feet,
 
 | Sheet key | Source | Poses (names are fixed) |
 |---|---|---|
-| `gus_sleep` (new) | `gus-sleeping.jpeg` (**pending upload**) | `lying` (breathing loop, horizontal on the sofa), `waking` (eyes open, stretch while lying), `sit_up` (lying → sitting transition), `recline` (any extra reclining frames) |
+| `gus_sleep` (new) | `gus-sleeping.png` (uploaded original, 1376×768 PNG, 4×2 grid). Row 0: four lying breathing frames, frame 2 with the mouth open. Row 1: 4 lying with eyes open, 5 stretch with arms up, 6 rolling or lying, 7 sitting up. | `lying` 0..3, `waking` 4..5, `sit_up` 6..7, `recline` 4. The lying art runs head upper-left to feet lower-right. Mirrored, it lies along the sofa's long axis (lower-left → upper-right). |
+| `gus_walk` (new) | `walk-cycles.png` (uploaded original, 1024×1024 PNG, 4×4 grid), row 0 = Gus walking toward the camera (3/4, facing right), row 1 = Gus walking away (3/4 back, facing right) | `walk_front` 0..3, `walk_back` 4..7. Mirror for leftward motion. |
+| `ray_walk` (new) | `walk-cycles.png`, row 2 = Ray walking toward the camera (frames 0..2; frame 3 of that row is a back view, so exclude it from `walk_front`), row 3 = Ray walking away | `walk_front` 0..2, `walk_back` 4..7 (the frame-3 back view may be added to `walk_back`). Mirror for leftward motion. |
 | `family_seated` (**replaced, same frame grid, chairs removed**) | `family-seated.jpeg` | `lisa_idle` 0..5, `ray_eat` 6..11, `june_idle` 12..17. Each frame also has `seat: [x, y]`, the hip point in frame pixels. |
 | `family_standing` (unchanged frames, poses added) | `family-standing.jpeg` | `lisa_stand` 0..3, `ray_stand` 4..7, `june_stand` 8..11 |
 | `room.png` (**replaced**) | `room.jpeg` + `scripts/art/clean_room.py` | Floor plates removed (under Ray, around the sofa, elsewhere on the floor) and the wood and rug texture reconstructed. **Dining-table plates and food stay.** `fg-*.png` are regenerated from the cleaned room. |
 
 Worker B documents every frame range, anchor and seat point in `docs/M4C_ASSETS.md`. All extraction is deterministic: re-running the scripts reproduces the PNGs byte for byte.
 
-Until `gus_sleep` exists, Worker A falls back to the existing `gus_rear` frames for the sofa. Worker A must not ship
+The originals `gus-sleeping.png` and `walk-cycles.png` were uploaded mid-milestone and are committed unmodified. Before they were integrated, Worker A fell back to the existing `gus_rear` frames for the sofa. Worker A must not ship
 an "upright seated" sleep: with no lying art, the sleep must still read as lying, or be flagged as blocked in the report.
 
 ## 4. Movement contract (Worker A)
@@ -79,7 +81,7 @@ an "upright seated" sleep: with no lying art, the sleep must still read as lying
 ### Reduced motion and dedicated art
 
 * Under `prefers-reduced-motion`, there is no walking: characters appear at their destination with no lerp, and the idle loops sit on base frames.
-* There is no dedicated walking art yet. Worker A uses existing standing frames with a small step bob, and keeps a `walk` pose hook so dedicated walk frames can drop in later.
+* Walking uses `gus_walk` and `ray_walk`: `walk_front` when moving down the screen (+y), `walk_back` when moving up (−y), mirrored for −x. The cadence is tied to distance travelled. Lisa and June do not walk. Standing frames with a step bob remain only as a fallback.
 
 ## 5. Must keep working
 
