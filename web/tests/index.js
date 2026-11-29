@@ -4,3 +4,4 @@ import './state_view.test.mjs';
 import './scheduler.test.mjs';
 import './mock_and_api.test.mjs';
 import './review_fixes.test.mjs';
+import './room.test.mjs';
