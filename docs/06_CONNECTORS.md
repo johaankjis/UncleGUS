@@ -1,5 +1,7 @@
 # 06 : Connectors (how Gus talks to the outside world)
 
+> **Shipped status (M5):** only **Upstash Redis** (memory) and **Ollama Cloud** (brain) are wired. Email uses `MockMailer`; a Resend path exists in `gus/mailer.py` but stays disabled unless all five `GUS_EMAIL_*`/`RESEND_*` variables are set deliberately. Pushover and Exa below are design notes; no code ships for them.
+
 ## How Sprites connectors work
 
 Credentials are stored once in the Fly.io org. A Sprite calls a gateway URL with **no auth header**. The gateway identifies the calling Sprite, checks the access policy, injects the real key, and forwards the request.

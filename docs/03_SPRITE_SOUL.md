@@ -49,7 +49,7 @@ with soul.once("invite:marigold-pemberton:2026") as act:
 * `once()` claims the key with an atomic `HSETNX` into the `soul:<name>:actions` hash (claim emulation on the connector path wire).
 * `Action.status` ∈ `new` (fresh claim, run it), `retry` (won a retry claim after a `failed` record), `done` (never run again), `started` (someone may have crashed mid-action → `needs_human=True`, never guess), `unavailable` (store down → **fail closed**, `should_run=False`).
 * `done()`/`fail()` write the ledger record first, then journal the outcome (`action_done`/`action_failed` events).
-* Keys are deterministic from intent, not time: `invite:<guest_id>:<year>`, `notify:rollback:<to_seq>`.
+* Keys are deterministic from intent, not time. The one shipped example is `invite:<guest_id>:<year>` (`gus/invites.py`).
 
 ## Stores
 

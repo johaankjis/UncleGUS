@@ -6,3 +6,8 @@ __pycache__/
 .DS_Store
 node_modules/
 .sprite
+
+# local recordings and offline-rehearsal evidence never belong in the public repo
+*.webm
+*.mp4
+docs/evidence/*rehearsal*

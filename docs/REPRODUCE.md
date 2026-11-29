@@ -1,6 +1,6 @@
 # REPRODUCE : exact commands
 
-Every command is runnable as-is; replace placeholders (`<upstash-gateway-url>`, `<ollama-gateway-url>`, `<sprite-name>`, `<stamp>`). Never commit real gateway URLs or Sprite names.
+Every command is runnable as-is; replace placeholders (`<upstash-gateway-url>`, `<ollama-gateway-url>`, `<sprite-name>`, `<stamp>`). Never commit real gateway or connector URLs, the `*.sprites.app` URL suffix, the Fly org name, or credentials (`tests/test_repo_hygiene.py` scans tracked files for the pattern-detectable ones).
 
 ## 1. Local run (no credentials)
 
@@ -26,7 +26,7 @@ node scripts/web_build.mjs --check    # web/build.json freshness
 
 ## 3. Offline rehearsal (fake Sprite, no network)
 
-Each rehearsal gets its own fake Sprite (one fake Gus, one journal directory). `setup` prints
+Stop the §1 dev server first: the fake Gus also listens on 127.0.0.1:8080. Each rehearsal gets its own fake Sprite (one fake Gus, one journal directory). `setup` prints
 `{"soul": ..., "gateway": ...}` for the fake Upstash; the commands below read them from it.
 
 M3A proofs (`validate_m3a.py`; P1 fails by design offline, because there is no `*.sprites.app` URL):
@@ -37,8 +37,10 @@ SETUP=$(scripts/sprite/rehearsal/fake_sprite.py setup --connector)
 SOUL=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["soul"])' <<<"$SETUP")
 GW=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["gateway"])' <<<"$SETUP")
 python3 scripts/sprite/validate_m3a.py --sprite rehearsal --soul "$SOUL" --gateway "$GW" \
-    --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --yes-real-restore
+    --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --yes-real-restore \
+    --evidence "$FAKE_SPRITE_ROOT/m3a-rehearsal.md"
 scripts/sprite/rehearsal/fake_sprite.py teardown
+unset FAKE_SPRITE_ROOT
 ```
 
 M5 demo (`demo_m5.py`, D1-D12). Mirror the real layout: the demo soul's journal lives in

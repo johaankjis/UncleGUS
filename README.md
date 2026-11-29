@@ -96,6 +96,6 @@ node scripts/web_build.mjs --check     # web/build.json freshness
 | Sprite checkpoint/restore, Upstash memory, rollback detection | **Real** (live Fly Sprite, real Upstash via the Sprites gateway) |
 | LLM brain | **Real** Ollama Cloud connector (canned fallback when down) |
 | Email | **Mock** (`MockMailer` writes a "mock outbox" document in the soul; the Resend path exists but is disabled unless all five `GUS_EMAIL_*`/`RESEND_*` variables are set deliberately) |
-| Pushover / Resend notifications | **Not implemented** (mentioned in early plans, no code) |
+| Pushover / Exa | **Not implemented** (named in the early design docs; no code ships) |
 
 No license file exists in this repository yet.

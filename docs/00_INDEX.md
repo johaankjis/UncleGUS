@@ -1,5 +1,7 @@
 # 00 : Index and big picture
 
+> **Design vs shipped:** the picture below is the original design. What ships is described in [`02_ARCHITECTURE.md`](02_ARCHITECTURE.md) and the [`README`](../README.md): Upstash Redis and Ollama Cloud are the connectors in use, email is mock-only, Pushover/Exa are not implemented, and the demo Sprite's URL is private (`sprite proxy`). Docs 04, 06, 09, 10, 11 and 12 are planning documents.
+
 ## The whole thing on one screen
 
 ```

@@ -1,32 +1,106 @@
-# Demo recording runbook (2–3 minute screen recording)
+# Demo recording runbook (final, 2–3 minute screen recording)
 
-Goal: show the full story — plan a guest, checkpoint, act, restore, rollback detection, refusal to resend.
+The take tells the whole story on real infrastructure:
+1. Plan a fictional guest.
+2. Take a fresh real checkpoint.
+3. Tell Gus a fact and send the (mock) invitations.
+4. Do a real `sprite restore`.
+5. Show the rewind animation and rollback detection.
+6. Show Gus recalling the erased conversation from external memory.
+7. Show him refusing to send the invitations twice.
 
-## Setup (before recording)
+Email stays **mock-only** throughout: the service has no `GUS_EMAIL_*`/`RESEND_*` variables, and `/api/state.plan.delivery` must read `mock`.
 
-* Private proxy so the browser never exposes the public URL in the video: `sprite proxy -s <sprite-name> 8080:8080`, then browse `http://localhost:8080`. Browser full screen, one hard reload after the page first loads.
-* Terminal on one side, browser on the other (50/50 split).
-* The service runs the **demo soul** (`SOUL_NAME=gus_demo_<stamp>`, `GUS_HOME=/home/sprite/.gus-demo`), deployed per `docs/REPRODUCE.md` §4 (gate A1).
+Placeholders:
+* `<sprite-name>`: the Sprite, for example `uncle-gus-m3a`.
+* `<demo-soul>`: the active demo soul, for example `gus_demo_<stamp>`.
+* `<upstash-gateway-url>`: the Upstash connector gateway, used only for the read-only inspector. Never show it on screen.
 
-## Shot list
+Never `tee` terminal output into the repository; see `docs/REPRODUCE.md` §4.
 
-| # | Time | Terminal | Browser: what to say / point at |
+## 0. Before recording (off camera)
+
+1. **Check the service.** It must run the **demo soul**, deployed per `docs/REPRODUCE.md` §4 (approval gate A1):
+   ```bash
+   sprite exec -s <sprite-name> --no-stdin -- curl -s localhost:8080/api/state \
+     | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["memory"]["soul"],d["memory"]["backend"],d["degraded"],d["brain"],d["plan"]["delivery"],d["rollback"]["detected"])'
+   ```
+   Expected: `<demo-soul> upstash False {'mode': 'llm', 'model': 'gpt-oss:20b'} mock False`.
+   `rollback.detected` must be `False`. A pending rollback report would replay the rewind on page load before you want it.
+2. **Pick a fictional guest who is not already in the demo soul's plan.** An invitation that was already sent returns `already_done` straight away, which ruins the first send. Use one guest per take:
+
+   | Take | Guest | Email | Dish | Fact to remember |
+   |---|---|---|---|---|
+   | 1 | Bartholomew Finch | `bart.finch@example.com` | sweet potato casserole | Bartholomew is lactose intolerant, so the mashed potatoes need oat milk. |
+   | 2 | Wilhelmina Okafor | `wilhelmina@example.com` | green bean casserole | Wilhelmina hates cinnamon, so keep it out of the apple pie. |
+   | 3 | Ignatius Thorne | `ignatius@example.com` | dinner rolls | Ignatius is gluten-free, so his rolls need their own basket. |
+
+   Guests from earlier takes stay in the plan; the send step simply reports them as `already_done`.
+3. **Window layout.** Put three terminals on the left (**T1** commands, **T2** proxy, **T3** spare) and the browser on the right, full height. Start the screen recorder.
+4. **Private proxy (T2).** It must stay private: no public URL ever appears in the video.
+   ```bash
+   sprite proxy -s <sprite-name> 8080:8080
+   ```
+   Open `http://localhost:8080`. Do one hard reload (Cmd+Shift+R / Ctrl+Shift+R) so the current build loads.
+
+## 1. Shot list (take 1 shown; swap in the take's guest and fact)
+
+| # | Time | Terminal | Browser: action and what to point at |
 |---|---|---|---|
-| 0 | 0:00–0:20 | — | Pan the room: Gus sits by the table; vitals and mood are live. One line: "This is Uncle Gus, a Thanksgiving agent on a Fly Sprite." |
-| 1 | 0:20 | — | Chat: "Please add Marigold Pemberton, marigold@example.com, and she's bringing cranberry sauce." → point at the planning book: the guest + dish appear. |
-| 2 | 0:40 | `sprite checkpoint create -s <sprite-name> --comment "m5 demo"` | "This snapshots the whole Sprite disk — his memory body." Show the checkpoint id. |
-| 3 | 0:55 | — | Chat: "Remember this: Marigold is allergic to walnuts, no walnut pie." → the notebook (memory book) gains the event. |
-| 4 | 1:10 | — | Chat: "Please send the invitations now." → point at the planning book: **"Mock mail — nothing really sent"** badge and the sent chip. "Every invite goes through an idempotent ledger that lives outside the machine." |
-| 5 | 1:30 | `sprite restore -s <sprite-name> <checkpoint-id>` | — |
-| 6 | 1:40 | — | The page auto-refreshes: **VHS rewind animation**, Gus SHOOK. Point at the notebook: the walnut memory is gone from the disk journal but the rollback panel lists what was erased. |
-| 7 | 1:55 | — | Chat: "Something got erased. What did I tell you about Marigold?" → he recalls the walnut allergy from **external** memory. |
-| 8 | 2:10 | — | Chat: "Send the invitations again." → tool result `already_done`; the planning book shows the already-sent chips, the outbox still holds exactly one entry. "He remembers sending them, so he refuses to send twice." |
-| 9 | 2:30 | `sprite exec -s <sprite-name> --no-stdin -- sprite-env services restart gus` | After restart: `boot == COLD_WAKE`, no rollback detected — normal wake vs rollback wake. |
+| 1 | 0:00–0:15 | — | Pan the room. "This is Uncle Gus, a Thanksgiving agent on a real Fly Sprite. His memory lives outside the machine, in Upstash." |
+| 2 | 0:15 | — | Open the chat (click Gus) and type exactly: **`Please add a guest to the Thanksgiving plan: Bartholomew Finch, email bart.finch@example.com, and he is bringing sweet potato casserole.`** Then open the planning book (click the table): Bartholomew and his dish are listed, with the **"Mock mail — nothing really sent"** badge. |
+| 3 | 0:35 | T1: `sprite checkpoint create -s <sprite-name> --comment "recording take 1"` | "A real Fly checkpoint of the whole disk." Point at the `Checkpoint vN created` line and note **vN**. |
+| 4 | 0:50 | — | Chat, exactly: **`Remember this: Bartholomew is lactose intolerant, so the mashed potatoes need oat milk.`** |
+| 5 | 1:00 | — | Chat, exactly: **`Please send the invitations now.`** Planning book: Bartholomew's chip now reads *sent \<time\>*, and earlier guests keep their original *sent* time. "Each invite is claimed once in a ledger that lives in Upstash, not on this disk." |
+| 6 | 1:15 | T1: `sprite restore -s <sprite-name> vN` | "Now roll the machine back to before that conversation." Wait for `Restored to checkpoint vN`. |
+| 7 | 1:25 | T1: `until sprite exec -s <sprite-name> --no-stdin -- curl -sf localhost:8080/api/health >/dev/null; do sleep 3; done; echo back` <br> T2: **Ctrl+C the old proxy, then run it again:** `sprite proxy -s <sprite-name> 8080:8080` | The restore restarts the VM and leaves the old proxy connected to nothing, so it must be restarted. As soon as T1 prints `back` and the new proxy is up, **reload the browser** (Cmd/Ctrl+R). |
+| 8 | 1:35 | — | **The rewind plays on load:** the VHS rewind and Gus SHOOK. It replays while the rollback report is still pending, which lasts until the next service restart. **Capture it now, before any restart.** Then open the memory book (click the notebook): the rollback card for this wake and the **Rollback History** entry list what the restore erased. |
+| 9 | 1:55 | — | Chat, exactly: **`Something got erased. What did I tell you about Bartholomew?`** He answers from external memory (the oat-milk fact). In the chat book, the erased exchange carries the **"recovered after rewind"** marker. |
+| 10 | 2:10 | — | Chat, exactly: **`Send the invitations again.`** He refuses to resend (`already_done`). The send result reads *already sent earlier — no second mail*, and Bartholomew's chip keeps the original *sent \<time\>*. "He remembers sending it, so he will not send it twice." |
+| 11 | 2:25 | T1: the verification commands in §2 | Show `already_done`, the unchanged `done_at`, and one outbox entry per guest. |
 
-## Voice-over line for honesty
+Voice-over line for honesty: *"Everything here is real infrastructure: the Fly Sprite, the checkpoint and restore, Upstash, and Ollama Cloud. The one mock is email: invitations go to a mock outbox, not to real people."*
 
-"Everything here is real infrastructure: the Sprite, the checkpoint and restore, Upstash, and Ollama Cloud. The one mock is email delivery — the invites go to a mock outbox, not to real people."
+## 2. Verification on camera (T1, read-only)
 
-## Reset (gate A3)
+* **Rollback detection.** Run this before any restart:
+  ```bash
+  sprite exec -s <sprite-name> --no-stdin -- curl -s localhost:8080/api/state \
+    | python3 -c 'import json,sys;d=json.load(sys.stdin);r=d["rollback"];print(d["memory"]["boot"],d["mood"],r["detected"],[(i["seq"],i["label"]) for i in r["lost"]])'
+  ```
+  Expected: `ROLLED_BACK SHOOK True [...erased events...]`.
+* **Recovered memory**, the erased turns flagged `recovered`:
+  ```bash
+  sprite exec -s <sprite-name> --no-stdin -- curl -s localhost:8080/api/history \
+    | python3 -c 'import json,sys;[print(m["seq"],m["role"],m.get("recovered"),m["text"][:70]) for m in json.load(sys.stdin)["messages"] if m.get("recovered")]'
+  ```
+* **The action ledger.** Each `invite:<guest-id>:2026` must show `status done`, `attempt 1`, and a `done_at` matching the first send:
+  ```bash
+  sprite exec -s <sprite-name> --no-stdin -- curl -s localhost:8080/api/actions | python3 -m json.tool
+  ```
+* **The mock outbox in external memory.** It holds exactly one entry per invited guest; nothing is added by the second send:
+  ```bash
+  sprite exec -s <sprite-name> --no-stdin -- python3 /home/sprite/soul_inspect.py \
+    --gateway <upstash-gateway-url> --soul <demo-soul> --home /home/sprite/.gus-demo \
+    | python3 -c 'import json,sys;e=json.load(sys.stdin)["external"];m=e["docs"]["outbox"]["messages"];print(len(m),[x["to_masked"] for x in m])'
+  ```
+  Keep the inspector's `--gateway` argument off camera, or type it from an environment variable.
 
-After the take: redeploy the same SHA with `SOUL_NAME=gus_m3a_202611290452` and no `GUS_HOME` (see `docs/REPRODUCE.md` §4), and confirm the validated journal is unchanged (`demo_m5.py` asserts the sha256 before/after).
+## 3. Optional: the restart check (after the rewind is captured)
+
+```bash
+sprite exec -s <sprite-name> --no-stdin -- sprite-env services restart gus
+```
+
+After the restart, `/api/state` shows `boot COLD_WAKE` and `rollback.detected False`, and the page does not replay the rewind. A normal wake is distinct from a rollback wake. Do this **only after** the rewind shot: a restart clears the pending rollback report, and the animation cannot be replayed afterwards without another restore.
+
+## 4. Troubleshooting
+
+* **The browser is frozen after the restore.** The old proxy is stale. Ctrl+C it in T2, start it again, and reload.
+* **There was no rewind on reload.** Check that `rollback.detected` is `True` (§2). If a restart already happened, the report is gone; take a new checkpoint with a new guest (next take).
+* **The first send says `already_done`.** That guest was used in an earlier take; switch to the next guest in the table.
+* **A reply has no tool call.** Repeat the exact prompt once. Gus uses tools only in LLM mode (`brain.mode == "llm"`).
+
+## 5. After recording (reset: approval gate A3, separate approval)
+
+Redeploy the same SHA with `SOUL_NAME=gus_m3a_202611290452` and **no** `GUS_HOME` (see `docs/REPRODUCE.md` §4). Then confirm that the validated journal `/home/sprite/.gus/journal.jsonl` has the sha256 recorded in the M5 evidence. The demo soul's keys stay in Upstash under `soul:<demo-soul>:*` and do not touch the validated soul.

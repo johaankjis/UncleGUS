@@ -28,7 +28,7 @@ Tagline: **Roll back the machine, not the memory.**
 ## Hackathon constraints (hard)
 
 * Event: Fly.io Hacksgiving. Deadline: **Sunday Nov 29, 2026, 11:59 PM PST** (2:59 AM ET Monday).
-* Must run on a Sprite. Must use at least one Sprites connector. We use: Ollama Cloud, Upstash Redis, Pushover, Resend (optional), Exa (stretch).
+* Must run on a Sprite. Must use at least one Sprites connector. Shipped: Ollama Cloud and Upstash Redis. Email is mock (`MockMailer`; the Resend path is disabled by default). Pushover and Exa were planned and are not implemented.
 * Submission needs: code link, demo video, one or two sentence description. See `docs/11_DEMO_AND_SUBMISSION.md`.
 
 ## Doc map
