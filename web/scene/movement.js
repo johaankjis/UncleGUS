@@ -2,8 +2,9 @@
 //
 // Gus is driven by the backend mood (the six moods keep their meaning):
 //   DROWSY           -> walk to the sofa, lie down, sleep (breathing + Zzz)
-//   GROGGY           -> wake, stretch, sit up, stand, walk back to the table
-//   CONTENT/STUFFED  -> sits on his dining chair (cushion chair, foreground right)
+//   GROGGY           -> wake, stretch, sit up, stand, walk back to the table, then SIT
+//   CONTENT/STUFFED  -> sits on his dining chair (cushion chair, foreground right),
+//                       seen from behind: he faces the table, his back to the camera
 //   HEATED/SHOOK     -> stands beside that chair with the mood's animation
 // Cousin Ray idles by the TV and, at bounded seeded-random intervals, walks to his
 // table chair, sits and eats, then walks back. Lisa and June stay on their chairs.
@@ -38,8 +39,12 @@ export const GET_UP_MS = 1500; // lying -> sitting up -> standing at sofa_front
 export const RAY_SIT_MS = 500; // stand <-> sit transition at the chair
 export const GUS_SIT_MS = 1100; // beside the chair (standing) <-> seated on the cushion
 export const GUS_SIT_SWITCH = 0.45; // sitT where the standing frame becomes the seated one
-/** Moods in which Gus sits on his dining chair; the other table moods stand beside it. */
-export const DINE_MOODS = Object.freeze(['CONTENT', 'STUFFED']);
+/**
+ * Moods in which Gus sits on his dining chair; the other table moods (HEATED, SHOOK)
+ * stand beside it. GROGGY sits too, but only once he is back at the table: the waking
+ * transition (waking -> get_up -> walk) always finishes first.
+ */
+export const DINE_MOODS = Object.freeze(['CONTENT', 'STUFFED', 'GROGGY']);
 export const FACING_THRESHOLD = 6; // |dx| below this keeps the previous facing
 
 export const RAY_SCHEDULE = Object.freeze({
@@ -55,9 +60,10 @@ const UPRIGHT_HOTSPOT = { dx: -88, dy: -204, w: 176, h: 210 };
 const LYING_HOTSPOT = { dx: -105, dy: -82, w: 210, h: 135 };
 const UPRIGHT_HEAD = { dx: 0, dy: -214 };
 const LYING_HEAD = { dx: 54, dy: -70 };
-// Seated on the dining chair, relative to the hip point (gus_seated mirrored, scale 1.4).
-const SEATED_HOTSPOT = { dx: -74, dy: -140, w: 113, h: 167 };
-const SEATED_HEAD = { dx: -13, dy: -148 };
+// Seated on the dining chair, relative to the hip point (gus_rear back view, scale 1.5):
+// the body spans frame x 24..104 / y 23..124 around the hip [72, 122].
+export const SEATED_HOTSPOT = Object.freeze({ dx: -74, dy: -152, w: 124, h: 158 });
+export const SEATED_HEAD = Object.freeze({ dx: -4, dy: -158 });
 
 /** Deterministic 32-bit PRNG (mulberry32): same seed -> same sequence. */
 export function mulberry32(seed) {
@@ -76,7 +82,7 @@ export function moodTarget(mood) {
   return mood === 'DROWSY' ? 'sofa' : 'table';
 }
 
-/** True when the mood keeps Gus seated on his dining chair (CONTENT, STUFFED). */
+/** True when the mood keeps Gus seated on his dining chair (CONTENT, STUFFED, GROGGY). */
 export function moodDines(mood) {
   return DINE_MOODS.includes(mood);
 }

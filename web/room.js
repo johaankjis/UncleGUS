@@ -5,7 +5,7 @@
 // and memory-recall notebook trigger without a DOM.
 
 import { MOODS, clamp } from './state_view.js';
-import { SEATS, OCCLUDERS, SCALES, TARGET_HEIGHT } from './scene/world.js';
+import { SEATS, OCCLUDERS, SCALES, TARGET_HEIGHT, buildDrawOrder } from './scene/world.js';
 import {
   createMovement,
   walkFrame,
@@ -124,18 +124,40 @@ export function selectGusAnimation(state = {}) {
  * who has not left yet use the standing yawn row instead of any couch frames.
  */
 /**
- * Pure per-mood animation for Gus SEATED on his dining chair (CONTENT, STUFFED): the
- * original gus_seated front frames (drawn mirrored so he faces the table).
- * CONTENT: eyes open, an occasional glance and chuckle. STUFFED: drowsy, hands on the
- * belly, the odd burp behind his hand. Frames 0 (back view), 6 (asleep with Zzz) and
- * the couch-only rows are never used here.
+ * Pure per-mood animation for Gus SEATED on his dining chair (CONTENT, STUFFED, GROGGY).
+ * The chair's backrest is on the camera side and he faces the table, so only his BACK is
+ * ever shown: `frames` are pose keys of SEATS.gus_table.frames on the `gus_rear` sheet
+ * ('sit' = back view, 'stretch' = back view with both arms thrown up), never a front
+ * frame. The mood reads through the breathing (`breatheMs` period, `breathePx` depth):
+ * CONTENT breathes easily, STUFFED slow and heavy, GROGGY stretches every few seconds.
+ * During the VHS rewind he stays in the chair and throws his arms up (startled).
  */
-export const GUS_DINE_REWIND_FRAME = 8; // startled, hand to his head
+export const GUS_DINE_SHEET = 'gus_rear';
+export const GUS_DINE_REWIND_POSE = 'stretch'; // startled in his chair, seen from behind
 export function selectGusDineAnimation(mood) {
+  const base = { mood, sheet: GUS_DINE_SHEET, view: 'back', placement: 'gus_table', isSeated: true };
   if (mood === 'STUFFED') {
-    return { key: 'STUFFED', mood, sheet: 'gus_seated', frames: [4, 5, 4, 5, 10, 5], fps: 1.2, placement: 'gus_table', isSeated: true };
+    return { ...base, key: 'STUFFED', frames: ['sit'], fps: 1, breatheMs: 5200, breathePx: 2 };
   }
-  return { key: 'CONTENT', mood, sheet: 'gus_seated', frames: [2, 2, 11, 2, 3, 2], fps: 0.9, placement: 'gus_table', isSeated: true };
+  if (mood === 'GROGGY') {
+    return {
+      ...base,
+      key: 'GROGGY',
+      frames: ['sit', 'sit', 'sit', 'sit', 'sit', 'stretch', 'stretch', 'sit'],
+      fps: 1.1,
+      breatheMs: 4200,
+      breathePx: 1,
+    };
+  }
+  return { ...base, key: 'CONTENT', frames: ['sit'], fps: 1, breatheMs: 3200, breathePx: 1 };
+}
+
+/** Pure seated breathing offset (room px, 0 or negative = chest rises) for a dine animation. */
+export function gusDineBreathe(anim, nowMs) {
+  const period = anim?.breatheMs > 0 ? anim.breatheMs : 3200;
+  const depth = anim?.breathePx > 0 ? anim.breathePx : 1;
+  const lift = Math.round(((1 - Math.cos((nowMs * Math.PI * 2) / period)) / 2) * depth);
+  return lift === 0 ? 0 : -lift;
 }
 
 export function selectGusTableAnimation(mood) {
@@ -937,13 +959,14 @@ export function createRoomRenderer({
   /**
    * Draw one frame with its anchor at room point (x, y). Options: `scale`, `flip`
    * (mirror around the anchor), `anchor` (override, frame px), `rotate` (radians,
-   * around the anchor) and `srcClipX` ([x0, x1) source columns to keep).
+   * around the anchor), `srcClipX` ([x0, x1) source columns to keep) and `srcClipY`
+   * ([y0, y1) source rows to keep).
    */
   function drawFrame(targetCtx, sheetKey, frameIndex, x, y, opts = {}) {
     if (!sheetReady(sheetKey)) return false;
     const fmeta = getFrameMeta(sheetKey, frameIndex);
     if (!fmeta) return false;
-    const { scale = 1, flip = false, anchor = null, rotate = 0, srcClipX = null } = opts;
+    const { scale = 1, flip = false, anchor = null, rotate = 0, srcClipX = null, srcClipY = null } = opts;
     let [sx, sy, sw, sh] = fmeta.rect;
     let [ax, ay] = anchor || fmeta.anchor;
     if (Array.isArray(srcClipX)) {
@@ -952,6 +975,13 @@ export function createRoomRenderer({
       sx += c0;
       sw = c1 - c0;
       ax -= c0;
+    }
+    if (Array.isArray(srcClipY)) {
+      const r0 = Math.max(0, Math.min(sh, srcClipY[0]));
+      const r1 = Math.max(r0, Math.min(sh, srcClipY[1]));
+      sy += r0;
+      sh = r1 - r0;
+      ay -= r0;
     }
     if (!(sw > 0) || !(sh > 0)) return false;
     targetCtx.save();
@@ -1082,19 +1112,19 @@ export function createRoomRenderer({
     }
   }
 
-  // Runtime occluders (world.OCCLUDERS): the room image re-drawn inside room-space
-  // polygons AFTER the characters, so the table top covers the legs of whoever sits
-  // on the far-side chairs. Cut from whatever room.png is loaded; no extra asset.
-  function drawRuntimeOccluders(targetCtx) {
+  // Runtime occluders (world.OCCLUDERS): the room image re-drawn inside a room-space
+  // polygon on top of the characters behind it (world.OCCLUDER_DEPTH), so the table top
+  // covers the legs of whoever sits on the far-side chairs and the backrest of Gus's
+  // chair covers his back. Cut from whatever room.png is loaded; no extra asset.
+  function drawRuntimeOccluder(targetCtx, key) {
+    const polygon = OCCLUDERS[key];
     const roomImg = images.room;
-    if (!roomImg || !roomImg.complete || roomImg.naturalWidth === 0) return;
-    for (const polygon of Object.values(OCCLUDERS)) {
-      targetCtx.save();
-      tracePolygon(targetCtx, polygon);
-      targetCtx.clip();
-      targetCtx.drawImage(roomImg, 0, 0, canvas.width, canvas.height);
-      targetCtx.restore();
-    }
+    if (!polygon || !roomImg || !roomImg.complete || roomImg.naturalWidth === 0) return;
+    targetCtx.save();
+    tracePolygon(targetCtx, polygon);
+    targetCtx.clip();
+    targetCtx.drawImage(roomImg, 0, 0, canvas.width, canvas.height);
+    targetCtx.restore();
   }
 
   // A seated family frame placed by its hip point on a room chair. With the chairless
@@ -1158,35 +1188,58 @@ export function createRoomRenderer({
     const standScale = SCALES.gus_standing;
     const onSofaPose = gus.pose === 'lying' || gus.pose === 'waking' || gus.pose === 'sit_up';
 
-    // Dining chair (CONTENT / STUFFED): the original gus_seated frames, mirrored to face
-    // the table, hip on the cushion. The chair's front post (runtime occluder) covers him.
+    // Dining chair (CONTENT / STUFFED / GROGGY): he faces the table with his back to the
+    // camera, hip on the cushion: rear-view frames only (no face). The backrest in front
+    // of him is drawn afterwards by the chair occluders.
     if (gus.pose === 'dine') {
       const seat = SEATS.gus_table;
-      let frame;
-      if (isRewinding) frame = GUS_DINE_REWIND_FRAME; // startled in his chair; no jump to standing
-      else {
-        const anim = selectGusDineAnimation(gus.mood);
-        frame = frozen ? anim.frames[0] : computeAnimationFrame(anim.frames, anim.fps, nowMs, { loop: true });
+      const anim = selectGusDineAnimation(gus.mood);
+      let poseKey = anim.frames[0];
+      let breathe = 0;
+      if (isRewinding) poseKey = GUS_DINE_REWIND_POSE; // startled in his chair; no jump to standing
+      else if (!frozen) {
+        poseKey = computeAnimationFrame(anim.frames, anim.fps, nowMs, { loop: true });
+        breathe = gusDineBreathe(anim, nowMs);
       }
-      // Settling: the last part of the transition eases the hip in from the chair's side.
+      const spec = seat.frames[poseKey] || seat.frames.sit;
+      // Settling: the last part of the transition lowers the hip onto the cushion from
+      // where he stood with his back turned.
       const k = Math.min(1, Math.max(0, (gus.dineT - GUS_SIT_SWITCH) / (1 - GUS_SIT_SWITCH)));
       const ease = 1 - k * k * (3 - 2 * k);
-      drawFrame(targetCtx, 'gus_seated', frame, gus.seatX + Math.round(ease * 34), gus.seatY - Math.round(ease * 14), {
+      drawFrame(targetCtx, seat.sheet, spec.frame, gus.seatX + Math.round(ease * 16), gus.seatY - Math.round(ease * 12) + breathe, {
         scale: seat.scale || SCALES.gus_seated,
-        flip: Boolean(seat.flip),
-        anchor: seat.hip,
+        flip: Boolean(spec.flip),
+        anchor: spec.hip,
+        srcClipY: spec.clipY,
       });
       return;
     }
     if (gus.pose === 'sit_turn') {
-      // First part of sitting down / last part of standing up: he turns toward the
-      // table and steps from beside the chair to the seat's edge.
+      // First part of sitting down / last part of standing up: he turns his back to the
+      // camera and steps from beside the chair to the seat's edge.
       const seat = SEATS.gus_table;
       const k = Math.min(1, gus.dineT / GUS_SIT_SWITCH);
       const e = k * k * (3 - 2 * k);
       const fx = gus.standX + (seat.stepPoint[0] - gus.standX) * e;
       const fy = gus.standY + (seat.stepPoint[1] - gus.standY) * e;
-      drawFrame(targetCtx, 'gus_standing', 0, fx, fy + Math.round(e * 10), { scale: standScale, flip: true });
+      if (isRewinding) {
+        // Rewind has priority: the SHOOK playback where he stands, mid-step.
+        const shook = selectGusAnimation({ mood: 'SHOOK', activity: 'at_table' });
+        const f = computeAnimationFrame(shook.frames, shook.fps, nowMs, { loop: true, rewindActive: true });
+        drawFrame(targetCtx, shook.sheet, f, fx, fy, { scale: standScale });
+        return;
+      }
+      if (optionalSheetReady('gus_walk')) {
+        const frames = resolvePoseFrames(atlas, 'gus_walk', 'walk_back');
+        const ref = resolvePoseFrames(atlas, 'gus_walk', 'walk_front')[0];
+        const travelled = Math.hypot(fx - gus.standX, fy - gus.standY);
+        drawFrame(targetCtx, 'gus_walk', walkFrame(frames, travelled, GUS_STRIDE), fx, fy, {
+          scale: fitScale('gus_walk', ref, TARGET_HEIGHT.gus_walk, 'height'),
+          flip: true, // walk art faces right; the seat is to his left
+        });
+        return;
+      }
+      drawFrame(targetCtx, 'gus_standing', 0, fx, fy, { scale: standScale, flip: true });
       return;
     }
 
@@ -1520,18 +1573,21 @@ export function createRoomRenderer({
     const frozen = reduced || isRewinding;
     const snap = movement.update(nowMs, { rewinding: isRewinding, reducedMotion: reduced });
     lastSnapshot = snap;
-    const characters = [
-      { y: snap.lisa.depthY, draw: () => drawSeatedLady(ctx, 'aunt_lisa', snap.lisa, nowMs, frozen) },
-      { y: snap.june.depthY, draw: () => drawSeatedLady(ctx, 'grandma_june', snap.june, nowMs, frozen) },
-      { y: snap.ray.depthY, draw: () => drawRay(ctx, snap.ray, nowMs, frozen) },
-      { y: snap.gus.depthY, draw: () => drawGus(ctx, snap.gus, nowMs, isRewinding, frozen) },
-    ];
-    characters.sort((a, b) => a.y - b.y);
-    for (const c of characters) c.draw();
-
-    // 8. Foreground occluders drawn AFTER the characters: the runtime table cut-outs
-    //    (legs of the seated family), then the atlas cut-outs (sofa backrest, table top).
-    drawRuntimeOccluders(ctx);
+    const draws = {
+      lisa: () => drawSeatedLady(ctx, 'aunt_lisa', snap.lisa, nowMs, frozen),
+      june: () => drawSeatedLady(ctx, 'grandma_june', snap.june, nowMs, frozen),
+      ray: () => drawRay(ctx, snap.ray, nowMs, frozen),
+      gus: () => drawGus(ctx, snap.gus, nowMs, isRewinding, frozen),
+    };
+    // 8. Runtime occluders are depth-sorted WITH the characters: the table bands cover
+    //    the far-side sitters' legs but never Gus at his chair in front of the table;
+    //    the backrest of his chair (posts, rails, slats) is drawn over him.
+    const order = buildDrawOrder(['lisa', 'june', 'ray', 'gus'].map((id) => ({ id, depthY: snap[id].depthY })));
+    for (const item of order) {
+      if (item.kind === 'character') draws[item.id]();
+      else drawRuntimeOccluder(ctx, item.id);
+    }
+    // Atlas cut-outs (sofa backrest, table top) stay on top of everybody.
     drawForeground(ctx);
 
     // 9. Pixel "Z" glyphs drifting up from sleeping Gus's head (lying on the sofa).

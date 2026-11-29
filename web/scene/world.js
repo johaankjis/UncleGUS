@@ -58,16 +58,23 @@ export const EDGES = Object.freeze([
 // names the foreground layer that must cover the character; `depthY` is the
 // floor y used for depth sorting.
 export const SEATS = Object.freeze({
-  // Gus's dining chair: the vacant cushion chair at the foreground-right end of the
-  // table. Its seat faces the table end, the backrest is on the camera side, so Gus
-  // sits facing left (gus_seated frames mirrored) with the backrest's front post drawn
-  // over him (occluder chair_e2_post). `point` is his hip on the cushion; `hip` is
-  // the hip in UNFLIPPED gus_seated frame px; `stepPoint` is where his feet are when
-  // he turns to sit down.
+  // Gus's dining chair: the cushion chair at the foreground-right end of the table. Its
+  // seat faces the table end (up-left on screen) and the backrest is on the camera side,
+  // so a seated Gus is seen FROM BEHIND: the rear-view frames of gus_rear, never a face.
+  // `point` is his hip on the cushion (measured on room.png: cushion top x 686-812,
+  // y 598-667; backrest posts x 747-760 / 807-819, top rail y 549 -> 528). `frames` are
+  // the rear poses: frame px hip, mirror flag and the source rows kept (`clipY` drops
+  // the feet, which hang past the cushion's far edge, hidden behind the seat).
+  // `stepPoint` is where his feet are when he has turned his back and stepped to the seat.
   gus_table: {
-    owner: 'gus', kind: 'sit', point: [735, 654], approach: 'gus_dining', chair: 'chair_e2',
-    flip: true, occluder: 'chair_e2_post', pose: 'gus_dine', depthY: 690, scale: 1.4,
-    hip: [40, 117], stepPoint: [792, 636],
+    owner: 'gus', kind: 'sit', point: [762, 630], approach: 'gus_dining', chair: 'chair_e2',
+    flip: false, view: 'back', sheet: 'gus_rear', occluder: 'chair_e2_back', pose: 'gus_dine',
+    depthY: 690, scale: 1.5, hip: [72, 122], stepPoint: [796, 634],
+    occluders: ['chair_e2_back', 'chair_e2_slat1', 'chair_e2_slat2', 'chair_e2_slat3', 'chair_e2_rail'],
+    frames: {
+      sit: { frame: 0, flip: false, hip: [72, 122], clipY: [0, 124] }, // back view, faces up-left
+      stretch: { frame: 11, flip: true, hip: [47, 106], clipY: [0, 108] }, // arms thrown up, mirrored
+    },
   },
   sofa: {
     owner: 'gus', kind: 'lie', point: [1114, 524], approach: 'sofa_front', chair: 'sofa',
@@ -92,21 +99,61 @@ export const IDLE_SPOTS = Object.freeze({
   gus_sofa: { owner: 'gus', waypoint: 'sofa_front', seat: 'sofa', pose: 'lying' },
 });
 
-// Foreground occluders cut from room.png AT RUNTIME (room-space polygons). They are
-// drawn after all characters, like atlas.room.foreground. `table_far` is the band of
-// table top just below the far edge (hides the legs of whoever sits on the far-side
-// chairs); `table_left` is the same for the head-of-table chair and stops before the
-// pie sprite (x >= 372) so the animated pie is never covered; `table_far` stops at
-// x = 752 and its lower-right edge stays above y ~508 so it never cuts into Gus standing
-// beside, or seated on, his chair at the table's right end.
+// Foreground occluders cut from room.png AT RUNTIME (room-space polygons): the room
+// image is re-drawn inside each polygon on top of the characters that are BEHIND it
+// (see OCCLUDER_DEPTH). `table_far` is the band of table top just below the far edge
+// (hides the legs of whoever sits on the far-side chairs); `table_left` is the same for
+// the head-of-table chair and stops before the pie sprite (x >= 372) so the animated
+// pie is never covered.
+//
+// Gus's cushion chair has its backrest on the camera side, so the whole backrest is in
+// front of him, traced piece by piece on room.png so the gaps between the slats stay
+// open and show him: `chair_e2_back` is the front post + top rail + back post as one
+// inverted U whose top edge follows the sloped rail (nothing above the rail is covered,
+// so his head and shoulders stay clear), `chair_e2_slat1..3` are the three slats and
+// `chair_e2_rail` is the lower rail at seat height.
 export const OCCLUDERS = Object.freeze({
   table_far: [[470, 346], [752, 478], [752, 500], [700, 519], [470, 451]],
   table_left: [[234, 420], [366, 363], [366, 480]],
-  // backrest frame of Gus's cushion chair (it is on the camera side of the seat): front
-  // post, top rail and back post as one inverted-U, so the gaps between the slats stay
-  // open and Gus shows through them when seated, and standing behind it when HEATED
-  chair_e2_post: [[745, 518], [822, 514], [822, 720], [805, 720], [805, 563], [761, 566], [761, 736], [745, 736]],
+  chair_e2_back: [
+    [746.5, 550], [760.5, 549], [807.5, 527.5], [807.5, 520.5], [819.5, 520.5], [819.5, 721],
+    [806.5, 721], [806.5, 560], [760.5, 581.5], [760.5, 745], [746.5, 745],
+  ],
+  chair_e2_slat1: [[767, 576], [777, 571.5], [777, 648.5], [767, 654]],
+  chair_e2_slat2: [[780, 570], [790.5, 565], [790.5, 641], [780, 647]],
+  chair_e2_slat3: [[794, 563.5], [802.5, 559.5], [802.5, 634], [794, 639]],
+  chair_e2_rail: [[760.5, 655.5], [806.5, 630], [806.5, 651.5], [760.5, 671.5]],
 });
+
+// Depth (floor y) of each occluder: it covers only characters whose depthY is SMALLER
+// (further back); a character further forward is drawn after it and is never covered.
+// The table bands sit just in front of the far-side chairs (Ray seated: 500) and behind
+// Gus at his chair (standing 622, seated 690), so `table_far` can never cut into him;
+// the chair backrest is in front of everybody.
+export const OCCLUDER_DEPTH = Object.freeze({
+  table_far: 505,
+  table_left: 505,
+  chair_e2_back: 745,
+  chair_e2_slat1: 745,
+  chair_e2_slat2: 745,
+  chair_e2_slat3: 745,
+  chair_e2_rail: 745,
+});
+
+/**
+ * Pure draw order for one frame: characters (`{ id, depthY }`) and occluders sorted by
+ * depth, back to front. On a tie the character is drawn first (the occluder covers it).
+ * Returns `[{ kind: 'character' | 'occluder', id, depthY }]`.
+ */
+export function buildDrawOrder(characters, occluders = OCCLUDERS, depths = OCCLUDER_DEPTH) {
+  const items = [];
+  characters.forEach((c, i) => items.push({ kind: 'character', id: c.id, depthY: c.depthY, order: i }));
+  Object.keys(occluders).forEach((id, i) => {
+    items.push({ kind: 'occluder', id, depthY: Number.isFinite(depths[id]) ? depths[id] : Infinity, order: i });
+  });
+  items.sort((a, b) => a.depthY - b.depthY || (a.kind === b.kind ? a.order - b.order : a.kind === 'character' ? -1 : 1));
+  return items.map(({ kind, id, depthY }) => ({ kind, id, depthY }));
+}
 
 // Character scales (constant, no perspective). Gus standing is 2.15 on gus_standing.
 // TARGET_HEIGHT is the on-screen body height in room px used to auto-fit sheets whose
@@ -115,7 +162,7 @@ export const SCALES = Object.freeze({
   gus_standing: 2.15,
   family_standing: 1.55,
   family_seated: 1.3,
-  gus_seated: 1.4, // seated art is drawn larger than gus_standing: 1.4 keeps his head size close
+  gus_seated: 1.5, // rear-view seated frames (gus_rear) on his dining chair
 });
 export const TARGET_HEIGHT = Object.freeze({
   gus_walk: 188, // matches gus_standing at 2.15

@@ -58,10 +58,12 @@ an "upright seated" sleep: with no lying art, the sleep must still read as lying
 ### Gus: a presentation state machine driven by the backend mood
 
 * **DROWSY:** walk to the sofa, lie down (`gus_sleep.lying`), and breathe gently with floating Zzz.
-* **GROGGY:** `waking`, then `sit_up`, then stand up, then walk to `gus_table`, then sit or stand there.
-* **CONTENT / STUFFED / HEATED / SHOOK:** at the table, with each mood's existing animation once he arrives.
+* **GROGGY:** `waking`, then `sit_up`, then stand up, then walk to `gus_table`, and only then sit down on his chair (he stretches in it now and then).
+* **CONTENT / STUFFED:** seated on his dining chair (`SEATS.gus_table`, the cushion chair at the foreground-right end of the table). The chair's backrest is on the camera side and he faces the table, so he is drawn **from behind** with the rear-view frames of `gus_rear` (never his face), hip on the cushion, and the backrest (posts, rails and each slat: `OCCLUDERS.chair_e2_*`) is drawn over his back with the slat gaps left open.
+* **HEATED / SHOOK:** standing beside that chair, with each mood's existing animation.
+* Runtime occluders are depth-sorted with the characters (`OCCLUDER_DEPTH`, `buildDrawOrder`): the table bands cover the far-side sitters' legs but are drawn before Gus at his chair, so the table never covers him.
 * A mood change while he is mid-path re-targets from his current position. He never teleports.
-* **Rewind has priority:** while the VHS rewind is active, the existing SHOOK override and the rewind playback win, and movement pauses.
+* **Rewind has priority:** while the VHS rewind is active, the existing SHOOK override and the rewind playback win, and movement pauses. A seated Gus stays in his chair for the tape (arms thrown up, still seen from behind).
 
 ### Cousin Ray
 
