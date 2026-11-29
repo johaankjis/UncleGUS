@@ -12,7 +12,7 @@ set -euo pipefail
 APP_DIR="${APP_DIR:-/home/sprite/uncle-gus}"
 GUS_HOME="${GUS_HOME:-/home/sprite/.gus}"
 TARBALL="${TARBALL:-/home/sprite/uncle-gus.tgz}"
-for v in "$REDIS_GATEWAY" "$SOUL_NAME" "$GUS_HOME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}"; do
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "$GUS_HOME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${GUS_LLM_TIMEOUT:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}"; do
   case "$v" in *,*) echo "env value contains a comma (sprite-env --env is comma-separated): $v" >&2; exit 2 ;; esac
 done
 
@@ -44,7 +44,11 @@ fi
 mkdir -p "$GUS_HOME"
 ENV="MOCK_CONNECTORS=0,REDIS_GATEWAY=${REDIS_GATEWAY},REDIS_WIRE=${REDIS_WIRE:-auto},REDIS_PIPELINE=${REDIS_PIPELINE:-auto}"
 ENV="${ENV},SOUL_NAME=${SOUL_NAME},GUS_HOME=${GUS_HOME}"
-if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENV="${ENV},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL:-llama3.2}"; fi
+if [ -n "${OLLAMA_GATEWAY:-}" ]; then
+  : "${GUS_MODEL:?GUS_MODEL is required with OLLAMA_GATEWAY}"
+  ENV="${ENV},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL}"
+fi
+if [ -n "${GUS_LLM_TIMEOUT:-}" ]; then ENV="${ENV},GUS_LLM_TIMEOUT=${GUS_LLM_TIMEOUT}"; fi
 sprite-env services delete gus >/dev/null 2>&1 || true
 sprite-env services create gus \
   --cmd "$APP_DIR/.venv/bin/python" \
