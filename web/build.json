@@ -1,0 +1,25 @@
+{
+  "id": "8acac9c7e1a4d7bc",
+  "modules": [
+    "api.js",
+    "app/contract.js",
+    "main.js",
+    "mock.js",
+    "panels/book_body.js",
+    "panels/book_chat.js",
+    "panels/book_clock.js",
+    "panels/book_memory.js",
+    "panels/book_planning.js",
+    "panels/frame.js",
+    "panels/helpers.js",
+    "panels/panels.js",
+    "panels/pixel.js",
+    "room.js",
+    "scene/geometry.js",
+    "scene/movement.js",
+    "scene/scene.js",
+    "scene/world.js",
+    "scheduler.js",
+    "state_view.js"
+  ]
+}

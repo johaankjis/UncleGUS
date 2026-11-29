@@ -573,3 +573,66 @@ describe('movement: Gus sits on his dining chair (CONTENT / STUFFED)', () => {
     assert.deepEqual([after.gus.x, after.gus.y], SEATS.gus_table.point);
   });
 });
+
+// M4D: the live path re-applies /api/state every 1.5 s (room.applyState -> setMood with
+// selectGusAnimation(state).key). Polling must never interrupt or restart the seating.
+import { selectGusAnimation as m4dSelectGusAnimation } from '../room.js';
+
+describe('M4D: live polling keeps Gus seated (no stand/sit flapping)', () => {
+  const liveState = (mood) => ({
+    mood,
+    activity: mood === 'DROWSY' ? 'on_couch' : mood === 'GROGGY' ? 'waking' : 'at_table',
+    vitals: { stomach: mood === 'STUFFED' ? 0.85 : 0.12, temper: 0.02, heartbeat: 0.55 },
+    rollback: { detected: false, active: false, lost: [] },
+  });
+
+  /** Advance `ms` at 60 fps while re-applying the same live state every 1.5 s (a poll). */
+  function pollFor(m, clock, mood, ms, seen) {
+    const end = clock.now + ms;
+    let nextPoll = clock.now;
+    while (clock.now < end) {
+      if (clock.now >= nextPoll) {
+        m.setMood(m4dSelectGusAnimation(liveState(mood)).key);
+        nextPoll += 1500;
+      }
+      clock.now += 16;
+      const g = m.update(clock.now).gus;
+      seen.push(`${g.phase}/${g.pose}`);
+    }
+    return m.getSnapshot().gus;
+  }
+
+  it('GROGGY -> CONTENT sits once, then 60 s of polls in CONTENT and in STUFFED stay seated', () => {
+    const clock = { now: 0 };
+    const m = createMovement({ seed: 3, now: 0 });
+    let seen = [];
+    let g = pollFor(m, clock, 'GROGGY', 3000, seen); // just back from the sofa: standing beside the chair
+    assert.equal(g.phase, 'table');
+    assert.deepEqual([g.x, g.y], WAYPOINTS.gus_dining);
+
+    seen = [];
+    g = pollFor(m, clock, 'CONTENT', 60000, seen);
+    const order = seen.filter((p, i) => p !== seen[i - 1]);
+    assert.deepEqual(order, ['sit_down/sit_turn', 'sit_down/dine', 'seated/dine'], 'one sit-down, never restarted');
+    assert.equal(g.phase, 'seated');
+    assert.equal(g.pose, 'dine');
+    assert.deepEqual([g.x, g.y], SEATS.gus_table.point);
+    assert.equal(g.occluder, 'chair_e2_post');
+
+    seen = [];
+    g = pollFor(m, clock, 'STUFFED', 60000, seen);
+    assert.deepEqual([...new Set(seen)], ['seated/dine'], 'CONTENT -> STUFFED never stands up');
+    assert.deepEqual([g.x, g.y], SEATS.gus_table.point);
+  });
+
+  it('a first poll in CONTENT or STUFFED places him seated at the hip point right away', () => {
+    for (const mood of ['CONTENT', 'STUFFED']) {
+      const clock = { now: 0 };
+      const m = createMovement({ seed: 1, now: 0 });
+      const seen = [];
+      const g = pollFor(m, clock, mood, 10000, seen);
+      assert.deepEqual([...new Set(seen)], ['seated/dine']);
+      assert.deepEqual([g.x, g.y], SEATS.gus_table.point);
+    }
+  });
+});

@@ -154,6 +154,20 @@ export function selectGusTableAnimation(mood) {
   return selectGusAnimation({ mood, activity: 'at_table' });
 }
 
+/**
+ * M4D cache-busting: the `?v=<build id>` query this module was loaded with (see
+ * web/index.html), reused for the sprite sheets and atlas.json so code and art always
+ * come from the same deploy. Empty when the module was loaded without a version.
+ */
+export function assetVersionQuery(moduleUrl = import.meta.url) {
+  try {
+    const v = new URL(moduleUrl).searchParams.get('v');
+    return v ? `?v=${encodeURIComponent(v)}` : '';
+  } catch {
+    return '';
+  }
+}
+
 // M4C sheets delivered by Worker B. Until a sheet is listed in atlas.json the renderer
 // uses the fallbacks documented next to each draw call.
 export const OPTIONAL_SHEETS = Object.freeze(['gus_sleep', 'gus_walk', 'ray_walk']);
@@ -739,11 +753,14 @@ export function createRoomRenderer({
     return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
   }
 
+  // M4D: sprites and the atlas are fetched under the same build id as this module.
+  const assetQuery = assetVersionQuery();
+
   function loadImage(key, filename) {
     if (typeof Image === 'undefined') return;
     const img = new Image();
     img.decoding = 'async';
-    img.src = `${spritesBaseUrl}/${filename}`;
+    img.src = `${spritesBaseUrl}/${filename}${assetQuery}`;
     images[key] = img;
   }
 
@@ -764,7 +781,7 @@ export function createRoomRenderer({
 
   // Also fetch atlas.json in background to sync exact anchors
   if (typeof fetch === 'function') {
-    fetch(`${spritesBaseUrl}/atlas.json`)
+    fetch(`${spritesBaseUrl}/atlas.json${assetQuery}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!isDestroyed && data && data.room && data.sheets) {

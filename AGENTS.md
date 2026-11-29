@@ -111,6 +111,7 @@ uncle-gus/
 7. **Keep `spritesoul` free of Gus specific code.** It must be usable by any agent on any Sprite. Gus imports it, never the reverse.
 8. **Demo first.** If a choice makes the 90 second video better and costs little, take it. If it adds a day, cut it.
 9. **When a fact about Sprites is marked VERIFY in these docs, check the live docs before relying on it** (`https://docs.fly.io/sprites`, index at `https://docs.fly.io/llms.txt`).
+10. **After any change under `web/` (code, CSS, sprites), run `node scripts/web_build.mjs` and commit `web/build.json`.** The page loads every module, stylesheet and sprite as `<url>?v=<build id>` so a deploy never runs the previous deploy's cached files. `node --test web/tests/` fails while the stamp is stale. Keep the inline loader in `web/index.html` stable.
 
 ## Commands (once code exists)
 

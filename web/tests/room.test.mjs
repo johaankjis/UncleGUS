@@ -682,3 +682,217 @@ describe('room: computeTvScreenTransform (source_inner -> parallelogram mapping)
     assert.equal(computeTvScreenTransform({ tl: [0, 0], tr: [10, 0], bl: [0, 10] }, [0, 0, 0, 10]), null);
   });
 });
+
+// ---------------------------------------------------------------------------
+// M4D seat hotfix: Gus stood beside the table in CONTENT on the live app because the
+// browser kept executing the PREVIOUS deploy's cached ES modules (scene/world.js,
+// scene/movement.js, room.js). The backend sends Last-Modified + ETag and no
+// Cache-Control, and module URLs carried no version, so a reload after a deploy
+// revalidated only index.html. These tests pin the versioned module graph.
+// ---------------------------------------------------------------------------
+import { mkdtempSync, mkdirSync, writeFileSync, cpSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { assetVersionQuery } from '../room.js';
+import { computeWebBuild, listWebFiles, readWebBuild, serializeWebBuild } from '../../scripts/web_build.mjs';
+
+const M4D_WEB_DIR = fileURLToPath(new URL('..', import.meta.url));
+const M4D_INDEX_HTML = readFileSync(join(M4D_WEB_DIR, 'index.html'), 'utf8');
+
+/** Static + dynamic import specifiers of a module source. */
+function m4dImportsOf(source) {
+  const out = [];
+  const re = /(?:^|\n)\s*(?:import|export)\s[^'";]*?from\s*['"]([^'"]+)['"]|(?:^|\n)\s*import\s*['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g;
+  for (let m = re.exec(source); m; m = re.exec(source)) out.push(m[1] || m[2] || m[3]);
+  return out;
+}
+
+/** Every module reachable from `entry` (paths relative to web/). */
+function m4dModuleGraph(entry) {
+  const seen = new Set();
+  const queue = [entry];
+  while (queue.length) {
+    const rel = queue.pop();
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    const base = new URL(rel, 'http://gus.test/');
+    for (const spec of m4dImportsOf(readFileSync(join(M4D_WEB_DIR, rel), 'utf8'))) {
+      queue.push(new URL(spec, base).pathname.slice(1));
+    }
+  }
+  return [...seen].sort();
+}
+
+/**
+ * Run the inline loader of index.html against a minimal fake DOM. `builds` is the
+ * sequence of build.json answers (null = the request fails). Returns what the page
+ * would load, in order.
+ */
+async function m4dBoot(builds) {
+  const boot = /<script id="gus-boot">([\s\S]*?)<\/script>/.exec(M4D_INDEX_HTML);
+  assert.ok(boot, 'index.html must contain the inline <script id="gus-boot"> loader');
+  const appended = []; // script / link elements in insertion order
+  const fetches = [];
+  const listeners = {};
+  let reloads = 0;
+  const makeEl = (tag) => ({ tag, parentNode: null, getAttribute(n) { return this[n]; } });
+  const parent = {
+    insertBefore(el) { el.parentNode = parent; appended.push(el); queueMicrotask(() => el.onload && el.onload()); },
+    removeChild(el) { el.parentNode = null; el.removed = true; },
+  };
+  const links = [...M4D_INDEX_HTML.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)].map((m) => ({
+    ...makeEl('link'), href: m[1], parentNode: parent,
+  }));
+  const document = {
+    hidden: false,
+    head: { appendChild: (el) => appended.push(el) },
+    body: { appendChild: (el) => appended.push(el) },
+    createElement: makeEl,
+    querySelectorAll: () => links,
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+  };
+  const fetchFn = async (url, opts) => {
+    fetches.push({ url, cache: opts && opts.cache });
+    const build = builds.length > 1 ? builds.shift() : builds[0];
+    if (build === null) throw new Error('offline');
+    return { ok: true, json: async () => JSON.parse(JSON.stringify(build)) };
+  };
+  const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r)); };
+  const timers = [];
+  new Function('document', 'fetch', 'location', 'setTimeout', 'clearTimeout', boot[1])(
+    document, fetchFn, { reload: () => { reloads += 1; } }, (fn) => { timers.push(fn); return timers.length; }, () => {}
+  );
+  await settle();
+  const scripts = appended.filter((el) => el.tag === 'script');
+  const importMap = scripts.find((el) => el.type === 'importmap');
+  return {
+    fetches,
+    links,
+    scripts,
+    styles: appended.filter((el) => el.tag === 'link').map((el) => el.href),
+    imports: importMap ? JSON.parse(importMap.textContent).imports : null,
+    entry: scripts.find((el) => el.type === 'module'),
+    reloads: () => reloads,
+    async show() { document.hidden = false; listeners.visibilitychange(); await settle(); },
+  };
+}
+
+/** The URLs one page load requests for its module graph, as the browser resolves them. */
+function m4dModuleUrls(page) {
+  const resolve = (rel) => (page.imports && page.imports[`./${rel}`] ? page.imports[`./${rel}`].slice(2) : rel);
+  return m4dModuleGraph('main.js').map(resolve);
+}
+
+describe('M4D: a deploy can never run stale cached modules (versioned module graph)', () => {
+  it('web/build.json is stamped for the current web/ contents', () => {
+    const expected = computeWebBuild();
+    assert.equal(
+      serializeWebBuild(readWebBuild() || {}),
+      serializeWebBuild(expected),
+      'web/build.json is stale. Run: node scripts/web_build.mjs (after ANY change under web/)'
+    );
+    assert.match(expected.id, /^[0-9a-f]{16}$/);
+  });
+
+  it('the manifest lists every module reachable from main.js, and nothing from tests or source art', () => {
+    const build = readWebBuild();
+    const graph = m4dModuleGraph('main.js');
+    assert.ok(graph.includes('scene/world.js') && graph.includes('scene/movement.js') && graph.includes('room.js'));
+    for (const mod of graph) assert.ok(build.modules.includes(mod), `${mod} is missing from web/build.json`);
+    for (const f of listWebFiles()) assert.ok(!/^(tests|assets\/source)\//.test(f) && f !== 'build.json', f);
+    assert.ok(listWebFiles().includes('assets/sprites/atlas.json'), 'sprite art is part of the build id');
+  });
+
+  it('the build id changes whenever a module or a sprite changes (and only then)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gus-build-'));
+    try {
+      for (const f of ['index.html', 'main.js', 'scene/world.js', 'assets/sprites/atlas.json']) {
+        mkdirSync(join(dir, f, '..'), { recursive: true });
+        cpSync(join(M4D_WEB_DIR, f), join(dir, f));
+      }
+      const a = computeWebBuild(dir);
+      assert.deepEqual(computeWebBuild(dir), a, 'deterministic');
+      mkdirSync(join(dir, 'tests'));
+      writeFileSync(join(dir, 'tests', 'x.test.mjs'), '// not shipped');
+      writeFileSync(join(dir, 'build.json'), serializeWebBuild(a));
+      assert.deepEqual(computeWebBuild(dir), a, 'tests and the manifest itself are not hashed');
+      // the 76fe1d6 change: Gus's waypoint moved from [846, 552] to the cushion chair
+      const world = readFileSync(join(dir, 'scene/world.js'), 'utf8');
+      writeFileSync(join(dir, 'scene/world.js'), world.replace('gus_dining: [822, 622]', 'gus_dining: [846, 552]'));
+      const b = computeWebBuild(dir);
+      assert.notEqual(b.id, a.id);
+      writeFileSync(join(dir, 'assets/sprites/atlas.json'), '{}');
+      assert.notEqual(computeWebBuild(dir).id, b.id);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('index.html has no unversioned module entry: the loader reads build.json uncached first', async () => {
+    assert.doesNotMatch(M4D_INDEX_HTML, /<script[^>]*type="module"/, 'a static module script would bypass the import map');
+    const page = await m4dBoot([readWebBuild()]);
+    assert.deepEqual(page.fetches, [{ url: 'build.json', cache: 'no-store' }]);
+  });
+
+  it('every module of the graph is requested as <module>?v=<build id>, import map first', async () => {
+    const build = readWebBuild();
+    const page = await m4dBoot([build]);
+    assert.equal(page.scripts[0].type, 'importmap', 'the import map must exist before the entry module is requested');
+    assert.equal(page.entry.src, `main.js?v=${build.id}`);
+    assert.equal(page.scripts.length, 2);
+    for (const url of m4dModuleUrls(page)) assert.ok(url.endsWith(`?v=${build.id}`), `${url} is not versioned`);
+    for (const mod of build.modules) assert.equal(page.imports[`./${mod}`], `./${mod}?v=${build.id}`);
+    // stylesheets move to versioned URLs too, and the unversioned ones are dropped
+    assert.deepEqual(page.styles.sort(), ['panels/panels.css', 'scene/scene.css', 'styles/base.css'].map((h) => `${h}?v=${build.id}`));
+    assert.ok(page.links.every((l) => l.removed));
+  });
+
+  it('REGRESSION: after a deploy no module URL of the previous deploy is reused (stale cache cannot be hit)', async () => {
+    // The browser's HTTP cache is keyed by URL. Deploy 1 leaves every module it loaded
+    // in the cache (heuristically fresh, no Cache-Control). Deploy 2 changes world.js.
+    const deploy1 = readWebBuild();
+    const deploy2 = { ...deploy1, id: 'feedfacefeedface' };
+    const cachedByDeploy1 = new Set(m4dModuleUrls(await m4dBoot([deploy1])));
+    const requestedByDeploy2 = m4dModuleUrls(await m4dBoot([deploy2]));
+    assert.ok(requestedByDeploy2.length >= 20);
+    const servedFromStaleCache = requestedByDeploy2.filter((url) => cachedByDeploy1.has(url));
+    assert.deepEqual(servedFromStaleCache, [], 'modules of the new deploy must not share URLs with the old one');
+  });
+
+  it('sprites and atlas.json follow the build id of room.js', () => {
+    assert.equal(assetVersionQuery('http://gus.test/room.js?v=abc123'), '?v=abc123');
+    assert.equal(assetVersionQuery('http://gus.test/room.js'), '');
+    assert.equal(assetVersionQuery('file:///repo/web/room.js'), '');
+    assert.equal(assetVersionQuery('not a url'), '');
+    assert.equal(assetVersionQuery(), '', 'tests import room.js unversioned');
+    const src = readFileSync(join(M4D_WEB_DIR, 'room.js'), 'utf8');
+    assert.match(src, /img\.src = `\$\{spritesBaseUrl\}\/\$\{filename\}\$\{assetQuery\}`/);
+    assert.match(src, /fetch\(`\$\{spritesBaseUrl\}\/atlas\.json\$\{assetQuery\}`\)/);
+  });
+
+  it('without build.json (request fails) the app still boots, unversioned', async () => {
+    const page = await m4dBoot([null]);
+    assert.equal(page.imports, null);
+    assert.equal(page.entry.src, 'main.js');
+    assert.deepEqual(page.styles, []);
+  });
+
+  it('a malformed build.json is ignored instead of producing broken URLs', async () => {
+    for (const bad of [{ id: 'a b"c', modules: [] }, { id: 'ok' }, { modules: ['main.js'] }, []]) {
+      const page = await m4dBoot([bad]);
+      assert.equal(page.entry.src, 'main.js');
+      assert.equal(page.imports, null);
+    }
+  });
+
+  it('a tab left open across a deploy reloads when it is shown again, and only then', async () => {
+    const build = readWebBuild();
+    const page = await m4dBoot([build, build, { ...build, id: 'feedfacefeedface' }]);
+    await page.show(); // same build: nothing happens
+    assert.equal(page.reloads(), 0);
+    await page.show(); // a new deploy landed while the tab was in the background
+    assert.equal(page.reloads(), 1);
+    assert.ok(page.fetches.every((f) => f.url === 'build.json' && f.cache === 'no-store'));
+  });
+});

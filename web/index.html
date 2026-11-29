@@ -17,6 +17,78 @@
     <div id="panel-root" class="panel-root"></div>
   </div>
   <noscript>Uncle Gus needs JavaScript to open the dining room.</noscript>
-  <script type="module" src="main.js"></script>
+  <!--
+    M4D: versioned module graph. The backend sends Last-Modified/ETag but no Cache-Control,
+    so browsers reuse cached ES modules for a while after a deploy (a reload revalidates
+    only this document) and Gus kept running the previous deploy's movement code.
+    build.json (stamped by scripts/web_build.mjs, never cached) names the build; every
+    module, stylesheet and sprite is then loaded as <url>?v=<build id>, so one page can
+    never mix files from two deploys. Keep this loader stable: a cached copy of this
+    document must still be able to boot the next deploy.
+  -->
+  <script id="gus-boot">
+    (function () {
+      var loadedId = null;
+
+      function readBuild() {
+        var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer = ctl ? setTimeout(function () { ctl.abort(); }, 4000) : null;
+        return fetch('build.json', { cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .catch(function () { return null; })
+          .then(function (b) {
+            if (timer) clearTimeout(timer);
+            var ok = b && typeof b.id === 'string' && /^[A-Za-z0-9._-]+$/.test(b.id) && Array.isArray(b.modules);
+            return ok ? b : null;
+          });
+      }
+
+      // Swap each stylesheet for its versioned URL (the old sheet stays until the new one is in).
+      function versionStyles(query) {
+        var links = Array.prototype.slice.call(document.querySelectorAll('link[rel="stylesheet"]'));
+        return Promise.all(links.map(function (link) {
+          return new Promise(function (resolve) {
+            var next = document.createElement('link');
+            var done = function () { if (link.parentNode) link.parentNode.removeChild(link); resolve(); };
+            next.rel = 'stylesheet';
+            next.href = link.getAttribute('href') + query;
+            next.onload = done;
+            next.onerror = function () { if (next.parentNode) next.parentNode.removeChild(next); resolve(); };
+            link.parentNode.insertBefore(next, link.nextSibling);
+            setTimeout(resolve, 4000);
+          });
+        }));
+      }
+
+      function start(build) {
+        var query = build ? '?v=' + build.id : '';
+        var ready = Promise.resolve();
+        if (build) {
+          loadedId = build.id;
+          var imports = {};
+          build.modules.forEach(function (m) { imports['./' + m] = './' + m + query; });
+          var map = document.createElement('script');
+          map.type = 'importmap';
+          map.textContent = JSON.stringify({ imports: imports });
+          document.head.appendChild(map); // before any module is requested
+          ready = versionStyles(query);
+        }
+        ready.then(function () {
+          var entry = document.createElement('script');
+          entry.type = 'module';
+          entry.src = 'main.js' + query;
+          document.body.appendChild(entry);
+        });
+      }
+
+      readBuild().then(start);
+
+      // A tab left open across a deploy still runs the old build: reload when it is shown again.
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden || loadedId === null) return;
+        readBuild().then(function (b) { if (b && b.id !== loadedId) location.reload(); });
+      });
+    })();
+  </script>
 </body>
 </html>
