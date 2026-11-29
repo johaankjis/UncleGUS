@@ -5,6 +5,15 @@
 // and memory-recall notebook trigger without a DOM.
 
 import { MOODS, clamp } from './state_view.js';
+import { SEATS, OCCLUDERS, SCALES, TARGET_HEIGHT } from './scene/world.js';
+import {
+  createMovement,
+  walkFrame,
+  walkBob,
+  GUS_STRIDE,
+  RAY_STRIDE,
+  WAKING_MS,
+} from './scene/movement.js';
 
 export const PIE_STAGES = 8; // Stages 0..7 (0 = full pie, 7 = empty crumbs)
 // pie.jpeg is not drawn in eating order: frame 5 is the whole pie cut into slices and
@@ -107,6 +116,83 @@ export function selectGusAnimation(state = {}) {
       };
   }
 }
+
+/**
+ * Pure per-mood animation for Gus STANDING AT THE TABLE (M4C). The four table moods
+ * keep their existing animations; GROGGY (just back from the sofa) and a DROWSY Gus
+ * who has not left yet use the standing yawn row instead of any couch frames.
+ */
+export function selectGusTableAnimation(mood) {
+  if (mood === 'GROGGY' || mood === 'DROWSY') {
+    return {
+      key: mood,
+      mood,
+      sheet: 'gus_standing',
+      row: 3,
+      frames: [12, 13, 14, 15],
+      fps: 2.5,
+      placement: 'gus_table',
+      isSeated: false,
+    };
+  }
+  return selectGusAnimation({ mood, activity: 'at_table' });
+}
+
+// M4C sheets delivered by Worker B. Until a sheet is listed in atlas.json the renderer
+// uses the fallbacks documented next to each draw call.
+export const OPTIONAL_SHEETS = Object.freeze(['gus_sleep', 'gus_walk', 'ray_walk']);
+export const DEFAULT_POSES = Object.freeze({
+  gus_sleep: { lying: [0, 1, 2, 3], waking: [4, 5], sit_up: [6, 7], recline: [4] },
+  gus_walk: { walk_front: [0, 1, 2, 3], walk_back: [4, 5, 6, 7] },
+  ray_walk: { walk_front: [0, 1, 2], walk_back: [4, 5, 6, 7] },
+  family_seated: {
+    lisa_idle: [0, 1, 2, 3, 4, 5],
+    ray_eat: [6, 7, 8, 9, 10, 11],
+    june_idle: [12, 13, 14, 15, 16, 17],
+  },
+  family_standing: { lisa_stand: [0, 1, 2, 3], ray_stand: [4, 5, 6, 7], june_stand: [8, 9, 10, 11] },
+});
+
+/**
+ * Pure pose lookup: `atlas.sheets[sheet].poses[pose]` as a list of frame indices
+ * (a list, or a {start,end} / {from,to} range), falling back to DEFAULT_POSES.
+ */
+export function resolvePoseFrames(atlas, sheetKey, pose) {
+  const raw = atlas?.sheets?.[sheetKey]?.poses?.[pose];
+  let frames = null;
+  if (Array.isArray(raw)) frames = raw;
+  else if (raw && Array.isArray(raw.frames)) frames = raw.frames;
+  else if (raw && typeof raw === 'object') {
+    const a = Number(raw.start ?? raw.from);
+    const b = Number(raw.end ?? raw.to);
+    if (Number.isInteger(a) && Number.isInteger(b) && b >= a) {
+      frames = Array.from({ length: b - a + 1 }, (_, i) => a + i);
+    }
+  }
+  frames = (frames || []).filter((f) => Number.isInteger(f) && f >= 0);
+  if (frames.length > 0) return frames;
+  return [...(DEFAULT_POSES[sheetKey]?.[pose] || [0])];
+}
+
+// Legacy family_seated sheet (chairs baked in, no per-frame `seat`): hip points in frame
+// pixels and the source column range that drops the baked chair post + stray slivers.
+export const LEGACY_SEAT_POINTS = Object.freeze({ lisa: [64, 104], june: [64, 106], ray_table: [68, 99] });
+export const LEGACY_SEAT_CLIP_X = Object.freeze([10, 92]);
+
+/** Pure seat (hip) point of a seated frame: `frame.seat` when present, else the legacy point. */
+export function seatPointForFrame(frameMeta, seatKey) {
+  const seat = frameMeta?.seat;
+  if (Array.isArray(seat) && seat.length === 2 && seat.every((v) => Number.isFinite(Number(v)))) {
+    return { point: [Number(seat[0]), Number(seat[1])], legacy: false };
+  }
+  return { point: [...(LEGACY_SEAT_POINTS[seatKey] || [60, 104])], legacy: true };
+}
+
+// Ray's eating loop on family_seated row 1 (indices into the `ray_eat` pose frames).
+export const RAY_EAT_SEQUENCE = Object.freeze([0, 1, 2, 3, 2, 3, 1, 0, 0, 4, 5, 4, 5, 0]);
+export const RAY_EAT_FPS = 2.2;
+// Fallback when gus_sleep is missing: a standing frame rotated to lie along the sofa.
+export const FALLBACK_LIE_ANGLE = 1.15; // radians clockwise: head toward the upper right
 
 /**
  * Pure mapping from stomach fullness (`vitals.stomach` in 0..1, or `raw.stomach_pct` in 0..100)
@@ -580,6 +666,7 @@ export function createRoomRenderer({
   onAtlasLoad = null,
   onEffectChange = null,
   spritesBaseUrl = 'assets/sprites',
+  movementSeed = null,
 } = {}) {
   if (!canvas || typeof canvas.getContext !== 'function') {
     return {
@@ -608,6 +695,13 @@ export function createRoomRenderer({
   let prevMemorySnap = null;
   let lastEffectRewinding = false;
   let lastEffectNotebook = false;
+
+  // M4C: live character movement (pure simulation, advanced once per frame).
+  let lastSnapshot = null;
+  const movement = createMovement({
+    seed: Number.isFinite(movementSeed) ? movementSeed : Date.now() % 2147483647,
+    now: Date.now(),
+  });
 
   // Prop history ring buffer for backward replay during VHS rewind (per docs/08)
   const propHistory = [];
@@ -659,6 +753,11 @@ export function createRoomRenderer({
       .then((data) => {
         if (!isDestroyed && data && data.room && data.sheets) {
           atlas = data;
+          // M4C optional sheets (gus_sleep, gus_walk, ray_walk) load once the atlas lists them.
+          for (const key of OPTIONAL_SHEETS) {
+            const file = data.sheets[key]?.file;
+            if (typeof file === 'string' && file && !images[key]) loadImage(key, file);
+          }
           if (typeof onAtlasLoad === 'function') {
             try { onAtlasLoad(atlas); } catch {}
           }
@@ -695,6 +794,8 @@ export function createRoomRenderer({
 
     gusAnim = selectGusAnimation(state);
     pieStage = mapStomachToPieStage(state);
+    // The presentation mood (activity on_couch/waking folded in) drives Gus's movement.
+    movement.setMood(gusAnim.key);
 
     if (pieStageIndicatorEl) {
       const slicesLeft = Math.max(0, PIE_STAGES - 1 - pieStage);
@@ -790,9 +891,87 @@ export function createRoomRenderer({
     targetCtx.restore();
   }
 
-  function placementY(key) {
-    const p = atlas.room?.placements?.[key] || DEFAULT_ATLAS.room.placements?.[key];
-    return p ? Number(p.y) || 0 : 0;
+  function sheetReady(sheetKey) {
+    const img = images[sheetKey];
+    return Boolean(img && img.complete && img.naturalWidth > 0);
+  }
+
+  // An M4C optional sheet is usable once the atlas lists it and its image has loaded.
+  function optionalSheetReady(sheetKey) {
+    return Boolean(atlas.sheets?.[sheetKey]) && sheetReady(sheetKey);
+  }
+
+  /**
+   * Draw one frame with its anchor at room point (x, y). Options: `scale`, `flip`
+   * (mirror around the anchor), `anchor` (override, frame px), `rotate` (radians,
+   * around the anchor) and `srcClipX` ([x0, x1) source columns to keep).
+   */
+  function drawFrame(targetCtx, sheetKey, frameIndex, x, y, opts = {}) {
+    if (!sheetReady(sheetKey)) return false;
+    const fmeta = getFrameMeta(sheetKey, frameIndex);
+    if (!fmeta) return false;
+    const { scale = 1, flip = false, anchor = null, rotate = 0, srcClipX = null } = opts;
+    let [sx, sy, sw, sh] = fmeta.rect;
+    let [ax, ay] = anchor || fmeta.anchor;
+    if (Array.isArray(srcClipX)) {
+      const c0 = Math.max(0, Math.min(sw, srcClipX[0]));
+      const c1 = Math.max(c0, Math.min(sw, srcClipX[1]));
+      sx += c0;
+      sw = c1 - c0;
+      ax -= c0;
+    }
+    if (!(sw > 0) || !(sh > 0)) return false;
+    targetCtx.save();
+    targetCtx.imageSmoothingEnabled = false;
+    targetCtx.translate(Math.round(x), Math.round(y));
+    if (rotate) targetCtx.rotate(rotate);
+    if (flip) targetCtx.scale(-1, 1);
+    targetCtx.drawImage(
+      images[sheetKey], sx, sy, sw, sh,
+      Math.round(-ax * scale), Math.round(-ay * scale), Math.round(sw * scale), Math.round(sh * scale)
+    );
+    targetCtx.restore();
+    return true;
+  }
+
+  // Scale for sheets whose frame resolution is not known in advance: `sheet.scale`
+  // from the atlas when present, else fit the opaque bounding box of a reference
+  // frame ('height' or bounding-box 'diag') to a target size in room px.
+  const fitCache = {};
+  function fitScale(sheetKey, frameIndex, target, mode) {
+    const declared = Number(atlas.sheets?.[sheetKey]?.scale);
+    if (Number.isFinite(declared) && declared > 0) return declared;
+    const cacheKey = `${sheetKey}:${frameIndex}:${mode}`;
+    if (fitCache[cacheKey]) return fitCache[cacheKey];
+    let scale = 1;
+    try {
+      const [sx, sy, sw, sh] = getFrameMeta(sheetKey, frameIndex).rect;
+      const c = canvas.ownerDocument.createElement('canvas');
+      c.width = sw;
+      c.height = sh;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.drawImage(images[sheetKey], sx, sy, sw, sh, 0, 0, sw, sh);
+      const data = g.getImageData(0, 0, sw, sh).data;
+      let x0 = sw, y0 = sh, x1 = -1, y1 = -1;
+      for (let py = 0; py < sh; py += 1) {
+        for (let px = 0; px < sw; px += 1) {
+          if (data[(py * sw + px) * 4 + 3] > 40) {
+            if (px < x0) x0 = px;
+            if (px > x1) x1 = px;
+            if (py < y0) y0 = py;
+            if (py > y1) y1 = py;
+          }
+        }
+      }
+      const bw = x1 - x0 + 1;
+      const bh = y1 - y0 + 1;
+      const measure = mode === 'diag' ? Math.hypot(bw, bh) : bh;
+      if (x1 >= x0 && measure > 0) scale = target / measure;
+    } catch {
+      scale = 1;
+    }
+    fitCache[cacheKey] = scale;
+    return scale;
   }
 
   function tracePolygon(targetCtx, polygon) {
@@ -870,11 +1049,155 @@ export function createRoomRenderer({
     }
   }
 
-  function drawFamilyMember(targetCtx, name, nowMs, frozen) {
-    const cfg = FAMILY_IDLE[name];
-    if (!cfg) return;
-    const frame = familyIdleFrame(name, nowMs, { reducedMotion: frozen });
-    drawSprite(targetCtx, cfg.sheet, frame, cfg.placement);
+  // Runtime occluders (world.OCCLUDERS): the room image re-drawn inside room-space
+  // polygons AFTER the characters, so the table top covers the legs of whoever sits
+  // on the far-side chairs. Cut from whatever room.png is loaded; no extra asset.
+  function drawRuntimeOccluders(targetCtx) {
+    const roomImg = images.room;
+    if (!roomImg || !roomImg.complete || roomImg.naturalWidth === 0) return;
+    for (const polygon of Object.values(OCCLUDERS)) {
+      targetCtx.save();
+      tracePolygon(targetCtx, polygon);
+      targetCtx.clip();
+      targetCtx.drawImage(roomImg, 0, 0, canvas.width, canvas.height);
+      targetCtx.restore();
+    }
+  }
+
+  // A seated family frame placed by its hip point on a room chair. With the chairless
+  // sheet the hip is `frame.seat`; the legacy sheet uses LEGACY_SEAT_POINTS and drops
+  // the baked chair post via LEGACY_SEAT_CLIP_X (temporary until the sheet is replaced).
+  function drawSeatedFrame(targetCtx, frameIndex, seatKey, hipX, hipY) {
+    const seat = SEATS[seatKey];
+    const { point, legacy } = seatPointForFrame(getFrameMeta('family_seated', frameIndex), seatKey);
+    drawFrame(targetCtx, 'family_seated', frameIndex, hipX, hipY, {
+      scale: seat.scale || SCALES.family_seated,
+      flip: Boolean(seat.flip),
+      anchor: point,
+      srcClipX: legacy ? LEGACY_SEAT_CLIP_X : null,
+    });
+  }
+
+  function drawSeatedLady(targetCtx, familyKey, snap, nowMs, frozen) {
+    const frame = familyIdleFrame(familyKey, nowMs, { reducedMotion: frozen });
+    drawSeatedFrame(targetCtx, frame, snap.seat, snap.seatX, snap.seatY);
+  }
+
+  function drawRay(targetCtx, ray, nowMs, frozen) {
+    const standScale = SCALES.family_standing;
+    if (ray.pose === 'sit') {
+      const eatFrames = resolvePoseFrames(atlas, 'family_seated', 'ray_eat');
+      let idx = 0;
+      if (!frozen && ray.phase === 'eat') {
+        idx = RAY_EAT_SEQUENCE[Math.floor((ray.phaseMs / 1000) * RAY_EAT_FPS) % RAY_EAT_SEQUENCE.length];
+      }
+      // Settling onto the seat: the hip eases down the last few px of the transition.
+      const rise = ray.sitT < 1 ? -Math.round((1 - ray.sitT) * 20) : 0;
+      drawSeatedFrame(targetCtx, eatFrames[idx % eatFrames.length], 'ray_table', ray.seatX, ray.seatY + rise);
+      return;
+    }
+    if (ray.pose === 'walk') {
+      if (optionalSheetReady('ray_walk')) {
+        const frames = resolvePoseFrames(atlas, 'ray_walk', ray.dir === 'back' ? 'walk_back' : 'walk_front');
+        const ref = resolvePoseFrames(atlas, 'ray_walk', 'walk_front')[0];
+        drawFrame(targetCtx, 'ray_walk', walkFrame(frames, ray.dist, RAY_STRIDE), ray.x, ray.y, {
+          scale: fitScale('ray_walk', ref, TARGET_HEIGHT.ray_walk, 'height'),
+          flip: ray.facingLeft, // walk art faces right
+        });
+        return;
+      }
+      // Fallback (no ray_walk sheet): standing frame with a step bob tied to distance.
+      drawFrame(targetCtx, 'family_standing', 4, ray.x, ray.y + walkBob(ray.dist, RAY_STRIDE), {
+        scale: standScale,
+        flip: !ray.facingLeft, // standing art faces left
+      });
+      return;
+    }
+    // Standing: idle by the TV (occasional gesture), or lowering onto / rising from the chair.
+    const transition = ray.phase === 'sit_down' || ray.phase === 'stand_up';
+    const frame = ray.phase === 'idle' ? familyIdleFrame('cousin_ray', nowMs, { reducedMotion: frozen }) : 4;
+    const sink = transition ? Math.round(ray.sitT * 2 * 12) : 0;
+    const flip = ray.phase === 'idle' ? ray.idleFlip : transition ? false : !ray.facingLeft;
+    drawFrame(targetCtx, 'family_standing', frame, ray.x, ray.y + sink, { scale: standScale, flip });
+  }
+
+  function drawGus(targetCtx, gus, nowMs, isRewinding, frozen) {
+    const standScale = SCALES.gus_standing;
+    const onSofaPose = gus.pose === 'lying' || gus.pose === 'waking' || gus.pose === 'sit_up';
+
+    if (!onSofaPose) {
+      if (isRewinding) {
+        // Rewind has priority: the existing SHOOK playback, backward, where he stands.
+        const shook = selectGusAnimation({ mood: 'SHOOK', activity: 'at_table' });
+        const f = computeAnimationFrame(shook.frames, shook.fps, nowMs, { loop: true, rewindActive: true });
+        drawFrame(targetCtx, shook.sheet, f, gus.x, gus.y, { scale: standScale });
+        return;
+      }
+      if (gus.pose === 'mood') {
+        const anim = selectGusTableAnimation(gus.mood);
+        const f = frozen ? anim.frames[0] : computeAnimationFrame(anim.frames, anim.fps, nowMs, { loop: true });
+        drawFrame(targetCtx, anim.sheet, f, gus.x, gus.y, { scale: standScale });
+        return;
+      }
+      if (gus.pose === 'walk') {
+        if (optionalSheetReady('gus_walk')) {
+          const frames = resolvePoseFrames(atlas, 'gus_walk', gus.dir === 'back' ? 'walk_back' : 'walk_front');
+          const ref = resolvePoseFrames(atlas, 'gus_walk', 'walk_front')[0];
+          drawFrame(targetCtx, 'gus_walk', walkFrame(frames, gus.dist, GUS_STRIDE), gus.x, gus.y, {
+            scale: fitScale('gus_walk', ref, TARGET_HEIGHT.gus_walk, 'height'),
+            flip: gus.facingLeft, // walk art faces right
+          });
+          return;
+        }
+        // Fallback (no gus_walk sheet): standing frames with a step bob tied to distance.
+        drawFrame(targetCtx, 'gus_standing', walkFrame([1, 3], gus.dist, GUS_STRIDE * 2), gus.x, gus.y + walkBob(gus.dist, GUS_STRIDE), {
+          scale: standScale,
+          flip: gus.facingLeft,
+        });
+        return;
+      }
+      // Standing still: waiting for a segment, or the upright part of the sofa transition.
+      drawFrame(targetCtx, 'gus_standing', 0, gus.x, gus.y, { scale: standScale });
+      return;
+    }
+
+    const seat = SEATS.sofa;
+    const breathe = gus.pose === 'lying' && !frozen ? Math.round(Math.sin((nowMs * (Math.PI * 2)) / 3200)) : 0;
+    if (optionalSheetReady('gus_sleep')) {
+      const lying = resolvePoseFrames(atlas, 'gus_sleep', 'lying');
+      const waking = resolvePoseFrames(atlas, 'gus_sleep', 'waking');
+      const sitUp = resolvePoseFrames(atlas, 'gus_sleep', 'sit_up');
+      let frame = lying[0];
+      if (isRewinding) {
+        frame = waking[0]; // startled awake (eyes open) while the tape rewinds
+      } else if (gus.pose === 'lying') {
+        frame = frozen ? lying[0] : computeAnimationFrame(lying, 1.1, nowMs, { loop: true });
+      } else if (gus.pose === 'waking') {
+        // eyes open -> stretch -> eyes open, spread over the waking window
+        const k = Math.min(0.999, gus.phaseMs / WAKING_MS);
+        frame = k < 0.3 || k > 0.82 ? waking[0] : waking[waking.length - 1];
+      } else {
+        // sit_up: first frame = turning (almost lying), last frame = sitting upright
+        frame = gus.sitUpT > 0.5 ? sitUp[0] : sitUp[sitUp.length - 1];
+      }
+      drawFrame(targetCtx, 'gus_sleep', frame, gus.x, gus.y + breathe, {
+        scale: fitScale('gus_sleep', lying[0], TARGET_HEIGHT.gus_sleep, 'diag'),
+        flip: Boolean(seat.flip), // mirrored: feet lower-left, head upper-right along the sofa
+      });
+      return;
+    }
+    // TEMPORARY fallback (no gus_sleep sheet): a standing frame rotated to lie along the
+    // sofa's long axis, so sleep reads as lying and never as upright sitting.
+    const lieK = gus.pose === 'sit_up' ? gus.sitUpT * gus.sitUpT * (3 - 2 * gus.sitUpT) : 1;
+    let frame = 2;
+    if (isRewinding) frame = 20;
+    else if (gus.pose === 'waking') frame = gus.phaseMs % 700 < 350 ? 12 : 13;
+    else if (gus.pose === 'sit_up') frame = 13;
+    drawFrame(targetCtx, 'gus_standing', frame, gus.x, gus.y + breathe, {
+      scale: standScale,
+      rotate: FALLBACK_LIE_ANGLE * lieK,
+      anchor: [53, Math.round(102 - 44 * lieK)], // pivot slides from the feet to the body centre
+    });
   }
 
   function drawPixelZ(targetCtx, x, y, cell, alpha) {
@@ -1125,52 +1448,32 @@ export function createRoomRenderer({
     // 6. Wall clock hands (advance with uptime, spin backward during VHS rewind)
     drawWallClockHands(ctx, nowMs, isRewinding);
 
-    // 7. Characters — the ambient family + Uncle Gus, sorted by placement y so whoever
-    //    stands further forward (larger y) is drawn on top. Gus on the couch (DROWSY)
-    //    gets a slow 1-room-pixel breathing bob; during VHS rewind the family freezes
-    //    on its base frames.
-    const activeAnim = isRewinding
-      ? selectGusAnimation({ mood: 'SHOOK', activity: 'at_table' })
-      : gusAnim;
-    const gusFrame = computeAnimationFrame(activeAnim.frames, activeAnim.fps, nowMs, {
-      loop: true,
-      rewindActive: isRewinding,
-    });
-
-    const characters = Object.keys(FAMILY_IDLE).map((name) => ({
-      y: placementY(FAMILY_IDLE[name].placement),
-      draw: () => drawFamilyMember(ctx, name, nowMs, prefersReducedMotion() || isRewinding),
-    }));
-    characters.push({
-      y: placementY(activeAnim.placement),
-      draw: () => {
-        let gusOverride = null;
-        if (activeAnim.key === 'DROWSY') {
-          const bob =
-            prefersReducedMotion() || isRewinding
-              ? 0
-              : Math.round(Math.sin((nowMs * (Math.PI * 2)) / 3000));
-          if (bob !== 0) {
-            const gp =
-              atlas.room?.placements?.[activeAnim.placement] ||
-              DEFAULT_ATLAS.room.placements[activeAnim.placement];
-            if (gp) gusOverride = { ...gp, y: gp.y + bob };
-          }
-        }
-        drawSprite(ctx, activeAnim.sheet, gusFrame, activeAnim.placement, gusOverride);
-      },
-    });
+    // 7. Characters — advance the movement simulation (paused during the VHS rewind,
+    //    jumping to destinations under reduced motion), then depth-sort everyone by
+    //    feet y so whoever stands further forward is drawn on top.
+    const reduced = prefersReducedMotion();
+    const frozen = reduced || isRewinding;
+    const snap = movement.update(nowMs, { rewinding: isRewinding, reducedMotion: reduced });
+    lastSnapshot = snap;
+    const characters = [
+      { y: snap.lisa.depthY, draw: () => drawSeatedLady(ctx, 'aunt_lisa', snap.lisa, nowMs, frozen) },
+      { y: snap.june.depthY, draw: () => drawSeatedLady(ctx, 'grandma_june', snap.june, nowMs, frozen) },
+      { y: snap.ray.depthY, draw: () => drawRay(ctx, snap.ray, nowMs, frozen) },
+      { y: snap.gus.depthY, draw: () => drawGus(ctx, snap.gus, nowMs, isRewinding, frozen) },
+    ];
     characters.sort((a, b) => a.y - b.y);
     for (const c of characters) c.draw();
 
-    // 8. Foreground cut-outs (sofa backrest, table top) drawn AFTER the characters so the
-    //    backrest covers seated Gus's lower body and the table top hides the family's shoes.
+    // 8. Foreground occluders drawn AFTER the characters: the runtime table cut-outs
+    //    (legs of the seated family), then the atlas cut-outs (sofa backrest, table top).
+    drawRuntimeOccluders(ctx);
     drawForeground(ctx);
 
-    // 9. Pixel "Z" glyphs drifting up from above sleeping Gus's head (DROWSY on the couch).
-    if (activeAnim.key === 'DROWSY' && activeAnim.placement === 'gus_couch') {
-      drawZzz(ctx, getGusHeadAnchor(currentState || {}, atlas), nowMs);
+    // 9. Pixel "Z" glyphs drifting up from sleeping Gus's head (lying on the sofa).
+    if (snap.gus.phase === 'sleep' && !isRewinding) {
+      drawZzz(ctx, movement.getGusHeadAnchor(), nowMs);
     }
+    const activeAnim = { mood: isRewinding ? 'SHOOK' : gusAnim.mood };
 
     // 10. Atmospheric lighting & mood tint
     drawMoodAtmosphere(ctx, activeAnim.mood, nowMs, isRewinding, isNotebookGlowing);
@@ -1208,11 +1511,18 @@ export function createRoomRenderer({
     triggerVhsRewind,
     triggerMemoryRecall,
     getAtlas: () => atlas,
-    getHotspotRects: () => getRoomHotspotRects(currentState || {}, atlas),
-    getGusHeadAnchor: () => getGusHeadAnchor(currentState || {}, atlas),
+    // Gus's rect and head anchor follow his LIVE position (walking, lying, getting up).
+    getHotspotRects: () => ({
+      ...getRoomHotspotRects(currentState || {}, atlas),
+      gus: movement.getGusHotspot(),
+    }),
+    getGusHeadAnchor: () => movement.getGusHeadAnchor(),
+    getMovementSnapshot: () => lastSnapshot || movement.getSnapshot(),
+    triggerRayTrip: () => movement.triggerRayTrip(),
     getStateSummary() {
       return {
         gusAnim,
+        movement: lastSnapshot || movement.getSnapshot(),
         pieStage,
         isRewinding: Date.now() < vhsUntilMs,
         isNotebookGlowing: Date.now() < notebookRecallUntilMs,

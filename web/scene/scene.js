@@ -353,6 +353,25 @@ export function createScene({ root, store, panels, actions }) {
     applyLayout();
   };
   win.addEventListener('resize', onResize);
+  // ---------------------------------------------------------------- live Gus follow
+  // Gus walks, lies down and gets up (M4C): poll his live rect every frame so the
+  // hotspot and the speech bubble stay glued to him, and pan-follow on placement change.
+  let followRaf = null;
+  let lastGusKey = '';
+  const followGus = () => {
+    const g = room.getHotspotRects().gus;
+    const key = `${g.x},${g.y},${g.w},${g.h}`;
+    if (key !== lastGusKey) {
+      lastGusKey = key;
+      if (lastGusPlacement !== null && g.placement !== lastGusPlacement) panFollowGus();
+      lastGusPlacement = g.placement;
+      applyLayout();
+    }
+    followRaf = win.requestAnimationFrame(followGus);
+  };
+  if (typeof win.requestAnimationFrame === 'function') followRaf = win.requestAnimationFrame(followGus);
+  win.__room = room; // debugging + browser checks (movement snapshot, Ray trip)
+
   // ---------------------------------------------------------------- init
   const vm0 = store.getViewModel();
   if (vm0) updateFromVm(vm0);
@@ -366,6 +385,7 @@ export function createScene({ root, store, panels, actions }) {
       stopTyping();
       win.clearTimeout(chatTimer);
       win.removeEventListener('resize', onResize);
+      if (followRaf !== null && typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(followRaf);
       root.removeEventListener('pointerdown', onPointerDown);
       root.removeEventListener('pointermove', onPointerMove);
       root.removeEventListener('pointerup', onPointerUp);
