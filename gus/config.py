@@ -17,6 +17,8 @@ DEFAULT_GROGGY_S = 45.0
 DEFAULT_WAKE_GAP_S = 30.0
 DEFAULT_MODEL = "llama3.2"
 DEFAULT_LLM_TIMEOUT_S = 30.0
+DEFAULT_EVENT_YEAR = 2026
+EMAIL_AUTHORIZED_TOKEN = "yes-send-real-email"
 
 
 def _env_float(name: str, default: float) -> float:
@@ -78,6 +80,14 @@ class Config:
     soul_store_file: Path | None = None
     heartbeat_s: float = 10.0
     shook_s: float = 300.0
+    # M3B: planning, invites and tools
+    event_year: int = DEFAULT_EVENT_YEAR
+    tools_mode: str = "auto"  # auto | on | off (brain tool calling)
+    email_mode: str = ""  # GUS_EMAIL_MODE; "resend" requests real delivery
+    email_authorized: str = ""  # GUS_EMAIL_AUTHORIZED; must equal the token
+    resend_gateway: str | None = None
+    from_email: str | None = None
+    email_allowlist: tuple = ()  # addresses or "@domain" entries, lowercase
 
     @property
     def memory_backend(self) -> str:
@@ -105,6 +115,28 @@ class Config:
         if self.ollama_gateway and not self.mock_connectors:
             return "llm"
         return "canned"
+
+    @property
+    def delivery(self) -> str:
+        """`resend` only when EVERY real-email authorization variable is set
+        explicitly (GUS_EMAIL_MODE=resend, GUS_EMAIL_AUTHORIZED equal to the
+        safety token, RESEND_GATEWAY, GUS_FROM_EMAIL and a non-empty
+        GUS_EMAIL_ALLOWLIST). Anything missing means `mock`: no real mail."""
+        if (
+            self.email_mode == "resend"
+            and self.email_authorized == EMAIL_AUTHORIZED_TOKEN
+            and self.resend_gateway
+            and self.from_email
+            and self.email_allowlist
+        ):
+            return "resend"
+        return "mock"
+
+    @property
+    def tools_enabled(self) -> bool:
+        """Brain tool calling: GUS_TOOLS=off disables it; the default `auto`
+        (and `on`) means on in LLM mode."""
+        return self.brain_mode == "llm" and self.tools_mode in ("auto", "on")
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -134,4 +166,16 @@ class Config:
                              if os.environ.get("SOUL_STORE_FILE", "").strip() else None),
             heartbeat_s=_positive(_env_float("GUS_HEARTBEAT_S", 10.0), 10.0),
             shook_s=max(0.0, _env_float("GUS_SHOOK_S", 300.0)),
+            event_year=_positive(_env_int("GUS_EVENT_YEAR", DEFAULT_EVENT_YEAR),
+                                 DEFAULT_EVENT_YEAR),
+            tools_mode=_choice("GUS_TOOLS", ("auto", "on", "off"), "auto"),
+            email_mode=os.environ.get("GUS_EMAIL_MODE", "").strip().lower(),
+            email_authorized=os.environ.get("GUS_EMAIL_AUTHORIZED", "").strip(),
+            resend_gateway=os.environ.get("RESEND_GATEWAY", "").strip() or None,
+            from_email=os.environ.get("GUS_FROM_EMAIL", "").strip() or None,
+            email_allowlist=tuple(
+                entry.strip().lower()
+                for entry in os.environ.get("GUS_EMAIL_ALLOWLIST", "").split(";")
+                if entry.strip()
+            ),
         )

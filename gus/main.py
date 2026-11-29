@@ -23,14 +23,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 
 from .body import BodySensor, MoodEngine, activity_for
 from .brain import Brain
 from .config import Config
+from .invites import send_invites
+from .mailer import make_mailer
 from .memory import Memory, describe_loss, fallback_lesson
+from .plan import (
+    DISH_MAX,
+    EMAIL_RE,
+    NAME_MAX,
+    Plan,
+    PlanDegraded,
+    PlanFull,
+    PlanNotFound,
+)
 
 logger = logging.getLogger("gus.main")
 
@@ -58,6 +69,67 @@ class ChatRequest(BaseModel):
         return trimmed
 
 
+class GuestIn(BaseModel):
+    """POST /api/plan/guests body. Validation errors are 422, Pydantic style."""
+    name: str
+    email: str | None = None
+    dish: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validated_name(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not (1 <= len(trimmed) <= NAME_MAX):
+            raise ValueError(f"name must be 1-{NAME_MAX} characters after trimming")
+        return trimmed
+
+    @field_validator("email")
+    @classmethod
+    def _validated_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip().lower()
+        if not trimmed:
+            return None
+        if not EMAIL_RE.match(trimmed):
+            raise ValueError(f"email {trimmed!r} is not a valid address")
+        return trimmed
+
+    @field_validator("dish")
+    @classmethod
+    def _validated_dish(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if len(trimmed) > DISH_MAX:
+            raise ValueError(f"dish must be at most {DISH_MAX} characters")
+        return trimmed or None
+
+
+class DishIn(BaseModel):
+    """POST /api/plan/dishes body."""
+    guest_id: str
+    dish: str | None = None
+
+    @field_validator("guest_id")
+    @classmethod
+    def _validated_guest_id(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("guest_id must contain at least one non-whitespace character")
+        return trimmed
+
+    @field_validator("dish")
+    @classmethod
+    def _validated_dish(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if len(trimmed) > DISH_MAX:
+            raise ValueError(f"dish must be at most {DISH_MAX} characters")
+        return trimmed or None
+
+
 class GusState:
     """In-memory app state: latest vitals, mood engine, history, speech."""
 
@@ -76,6 +148,10 @@ class GusState:
         self.brain = brain or Brain(config)
         self.engine = MoodEngine(config, self.clock())
         self.memory = memory if memory is not None else Memory(config, clock=self.clock)
+        self.plan = Plan(self.memory, clock=self.clock)
+        self.mailer = make_mailer(config, self.memory)
+        self.event_year = int(config.event_year)
+        self._plan_view: dict[str, Any] | None = None  # cached /api/state.plan
         self._background: set[asyncio.Task] = set()
         self._last_beat = 0.0
         self.vitals: dict[str, float] = {
@@ -107,6 +183,7 @@ class GusState:
         result = await asyncio.to_thread(self.memory.reconcile)
         self._last_beat = self.clock()
         await self._after_reconcile(result, startup=True)
+        await asyncio.to_thread(self.refresh_plan)
         await self._load_history()
 
     async def _load_history(self) -> None:
@@ -163,6 +240,7 @@ class GusState:
                 # External memory is authoritative again: reload so turns erased by a
                 # rollback (found only now) and turns from before the outage show up.
                 await self._load_history()
+                await asyncio.to_thread(self.refresh_plan)
         else:
             await asyncio.to_thread(self.memory.heartbeat)
 
@@ -175,10 +253,63 @@ class GusState:
         await asyncio.to_thread(self.memory.close)
 
     def memory_context(self) -> dict[str, Any]:
-        return {
+        context = {
             "lessons": list(self.memory.lessons_cache),
             "lost": [item["label"] for item in self.memory.rollback.get("lost", [])],
         }
+        history = self.memory.restore_history()
+        if history:  # the brain knows its restore count + the latest one
+            context["restore_count"] = len(history)
+            context["last_restore_at"] = history[-1].get("detected_at")
+        return context
+
+    # -- plan + invites (M3B) -----------------------------------------------------
+
+    def plan_view(self) -> dict[str, Any]:
+        """The /api/state.plan + /api/plan shape (masked emails, invite
+        status from the durable ledger). Blocking: call via to_thread."""
+        return self.plan.view(self.config.delivery, self.event_year)
+
+    def refresh_plan(self) -> dict[str, Any]:
+        """Recache the plan view after any change (or a memory recovery)."""
+        self._plan_view = self.plan_view()
+        return self._plan_view
+
+    def add_plan_guest(self, name: str, email: str | None = None,
+                       dish: str | None = None) -> dict[str, Any]:
+        """Add a guest; returns the plan view. Raises PlanFull/PlanDegraded."""
+        self.plan.add_guest(name, email=email, dish=dish)
+        return self.refresh_plan()
+
+    def assign_plan_dish(self, guest_ref: str, dish: str | None = None) -> dict[str, Any]:
+        self.plan.assign_dish(guest_ref, dish)
+        return self.refresh_plan()
+
+    def remove_plan_guest(self, guest_ref: str) -> dict[str, Any]:
+        self.plan.remove_guest(guest_ref)
+        return self.refresh_plan()
+
+    def send_invites_now(self) -> dict[str, Any]:
+        """Invite every guest through the once() ledger. Never sends twice."""
+        result = send_invites(self.memory, self.plan, self.mailer,
+                              self.event_year)
+        self.refresh_plan()
+        return result
+
+    def actions_view(self) -> dict[str, Any]:
+        """The durable action ledger, safe fields only (no unmasked data --
+        ledger meta/results never contain email addresses)."""
+        recs = self.memory.with_soul(lambda soul: soul.actions())
+        out = []
+        for rec in recs:
+            out.append({
+                key: rec.get(key)
+                for key in ("key", "status", "attempt", "started_at", "done_at",
+                            "failed_at", "error", "result", "meta")
+                if rec.get(key) is not None
+            })
+        return {"actions": out}
+
 
     # -- state snapshot ------------------------------------------------------
 
@@ -210,7 +341,11 @@ class GusState:
             "brain": {"mode": self.brain.mode, "model": self.brain.model_name},
             "seq": self.memory.seq,
             "rollback": self._rollback_view(now),
-            "plan": {"guests": []},
+            "rollback_history": self.memory.restore_history(),
+            "plan": self._plan_view if self._plan_view is not None else {
+                "guests": [], "updated_at": None,
+                "delivery": self.config.delivery, "event_year": self.event_year,
+            },
             "lessons": list(self.memory.lessons_cache),
             "degraded": self.memory.degraded,
             "memory": self.memory.info(),
@@ -250,7 +385,8 @@ class GusState:
         await asyncio.to_thread(self.memory.record_chat, message, reply, mood, source)
 
         self.history.append(
-            {"role": "user", "text": message, "ts": iso_utc(now), "mood": mood, "source": None}
+            {"role": "user", "text": message, "ts": iso_utc(now), "mood": mood,
+             "source": None, "recovered": False, "restore_id": None}
         )
         # Update speech/last_chat_at BEFORE the snapshot: the returned state is
         # "taken after the reply" (speech is the reply, last_chat_at is set).
@@ -264,6 +400,8 @@ class GusState:
                 "ts": state["server_time"],
                 "mood": state["mood"],
                 "source": source,
+                "recovered": False,
+                "restore_id": None,
             }
         )
         return {
@@ -332,6 +470,55 @@ def create_app(
     @app.get("/api/history")
     async def get_history() -> dict[str, Any]:
         return {"messages": list(gus.history)}
+
+    # ---- M3B: planning, invites and the action ledger -------------------------
+
+    @app.get("/api/plan")
+    async def get_plan() -> dict[str, Any]:
+        return await asyncio.to_thread(gus.plan_view)
+
+    @app.post("/api/plan/guests", status_code=201)
+    async def post_plan_guest(payload: GuestIn) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                gus.add_plan_guest, payload.name, payload.email, payload.dish
+            )
+        except PlanFull as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        except PlanDegraded as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+
+    @app.post("/api/plan/dishes")
+    async def post_plan_dish(payload: DishIn) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                gus.assign_plan_dish, payload.guest_id, payload.dish
+            )
+        except PlanNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        except PlanDegraded as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+
+    @app.delete("/api/plan/guests/{guest_id}")
+    async def delete_plan_guest(guest_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(gus.remove_plan_guest, guest_id)
+        except PlanNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        except PlanDegraded as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+
+    @app.post("/api/invites/send")
+    async def post_invites_send() -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(gus.send_invites_now)
+        except PlanDegraded as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+
+    @app.get("/api/actions")
+    async def get_actions() -> dict[str, Any]:
+        return await asyncio.to_thread(gus.actions_view)
+
 
     @app.get("/api/health")
     async def get_health() -> dict[str, Any]:

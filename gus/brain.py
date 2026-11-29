@@ -146,6 +146,14 @@ class Brain:
         lessons = [str(x) for x in memory.get("lessons") or []][:10]
         if lessons:
             blocks.append("LESSONS (survive rollbacks):\n" + "\n".join(f"  - {x}" for x in lessons))
+        restore_count = memory.get("restore_count")
+        if restore_count:
+            blocks.append(
+                f"ROLLBACK HISTORY: you have been restored to an older checkpoint "
+                f"{restore_count} time(s); the latest was detected at "
+                f"{memory.get('last_restore_at') or 'an unknown moment'}. "
+                f"Those evenings are memories now, not gaps."
+            )
         lost = [str(x) for x in memory.get("lost") or []][:20]
         if mood == "SHOOK" and lost:
             blocks.append("ROLLBACK: these were erased from your disk, but you remember them:\n"

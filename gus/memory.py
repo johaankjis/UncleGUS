@@ -78,6 +78,11 @@ class Memory:
         self.last_result: ReconcileResult | None = None
         self.rollback: dict[str, Any] = {"detected": False, "detected_at": None, "lost": []}
         self.lessons_cache: list[str] = []
+        # M3B: permanent rollback history (stored restore records), oldest first.
+        # Refreshed on reconcile and every heartbeat; a normal restart never
+        # replays the rewind (that stays driven by self.rollback).
+        self.rollback_history: list[dict[str, Any]] = []
+        self._restore_ranges: list[tuple[int, int, str | None]] = []  # (from, to, restore_id)
 
     @property
     def soul(self) -> Soul:
@@ -89,6 +94,53 @@ class Memory:
                               store=self._store, clock=self._clock)
         return self._soul
 
+    def with_soul(self, fn: Callable[[Soul], Any]) -> Any:
+        """Run fn(soul) under the memory lock (serializes all soul access)."""
+        with self._lock:
+            return fn(self.soul)
+
+    # -- restore history --------------------------------------------------------
+
+    def _refresh_restore_history_locked(self) -> None:
+        """soul.restores() -> the /api/state rollback_history shape. Lock held.
+        A store failure keeps the last known list (never wipes it to [])."""
+        recs = self.soul.restores()
+        if self.soul.degraded:
+            return
+        out = []
+        for rec in recs:
+            from_seq = rec.get("from_seq")
+            to_seq = rec.get("to_seq")
+            lost_count = rec.get("lost_count")
+            if lost_count is None and isinstance(from_seq, int) and isinstance(to_seq, int):
+                lost_count = to_seq - from_seq + 1
+            out.append({
+                "restore_id": rec.get("restore_id"),
+                "detected_at": rec.get("detected_at"),
+                "from_seq": from_seq,
+                "to_seq": to_seq,
+                "lost_count": lost_count,
+                "lost_kinds": list(rec.get("lost_kinds") or []),
+                "diverged": bool(rec.get("diverged")),
+            })
+        self.rollback_history = out
+        self._restore_ranges = [
+            (r["from_seq"], r["to_seq"], r["restore_id"])
+            for r in out
+            if isinstance(r["from_seq"], int) and isinstance(r["to_seq"], int)
+        ]
+
+    def _restore_id_for_seq(self, seq: int) -> str | None:
+        """The most recent restore whose [from_seq, to_seq] contains seq."""
+        for from_seq, to_seq, restore_id in reversed(self._restore_ranges):
+            if from_seq <= seq <= to_seq:
+                return restore_id
+        return None
+
+    def restore_history(self) -> list[dict[str, Any]]:
+        """The cached permanent rollback history (never hits the store)."""
+        return list(self.rollback_history)
+
     # -- reconcile -------------------------------------------------------------
 
     def reconcile(self, *, retry: bool = False) -> ReconcileResult:
@@ -96,6 +148,7 @@ class Memory:
         reflected in self.rollback. Repeated calls never re-announce a rollback."""
         with self._lock:
             result = self.soul.retry() if retry else self.soul.reconcile()
+            self._refresh_restore_history_locked()
         self.last_result = result
         if not retry or (self.boot_kind == "DEGRADED" and result.kind != "DEGRADED"):
             self.boot_kind = result.kind
@@ -127,7 +180,11 @@ class Memory:
 
     def heartbeat(self) -> bool:
         with self._lock:
-            return self.soul.heartbeat()
+            ok = self.soul.heartbeat()
+            # every heartbeat also refreshes the permanent rollback history
+            # (the refresh itself keeps the last known list on a store blip)
+            self._refresh_restore_history_locked()
+            return ok
 
     def add_lesson(self, text: str) -> bool:
         with self._lock:
@@ -155,7 +212,9 @@ class Memory:
 
     def chat_history(self, limit: int = 50) -> list[dict[str, Any]]:
         """Chat turns from external memory (survives rollback), as /api/history entries.
-        Turns erased from the local disk by a detected rollback are flagged `lost`."""
+        Turns erased from the local disk by a rollback detected in this process are
+        flagged `lost`; turns inside any stored restore's range are flagged
+        `recovered` (permanent, with the restore_id) -- two separate markers."""
         lost_seqs = {item["seq"] for item in self.rollback.get("lost", [])}
         with self._lock:
             events = self.soul.recent(limit=max(limit, 1) * 2)
@@ -164,11 +223,15 @@ class Memory:
             if ev.kind != CHAT_KIND or not isinstance(ev.data, dict):
                 continue
             lost = ev.seq in lost_seqs
+            restore_id = self._restore_id_for_seq(ev.seq)
             mood = ev.data.get("mood")
             out.append({"role": "user", "text": str(ev.data.get("user", "")), "ts": ev.ts,
-                        "mood": mood, "source": None, "seq": ev.seq, "lost": lost})
+                        "mood": mood, "source": None, "seq": ev.seq, "lost": lost,
+                        "recovered": restore_id is not None, "restore_id": restore_id})
             out.append({"role": "gus", "text": str(ev.data.get("reply", "")), "ts": ev.ts,
-                        "mood": mood, "source": ev.data.get("source"), "seq": ev.seq, "lost": lost})
+                        "mood": mood, "source": ev.data.get("source"), "seq": ev.seq,
+                        "lost": lost, "recovered": restore_id is not None,
+                        "restore_id": restore_id})
         return out[-limit:]
 
     @property

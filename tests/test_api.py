@@ -15,10 +15,13 @@ from tests.conftest import TS_RE, make_client, make_config
 STATE_KEYS = {
     "mood", "mood_reason", "vitals", "raw", "activity", "speech",
     "awake_since", "last_wake", "last_chat_at", "brain", "seq",
-    "rollback", "plan", "lessons", "degraded", "memory", "family", "server_time",
+    "rollback", "rollback_history", "plan", "lessons", "degraded", "memory",
+    "family", "server_time",
 }
 CHAT_KEYS = {"reply", "source", "mood", "tool_results", "state"}
-HISTORY_MESSAGE_KEYS = {"role", "text", "ts", "mood", "source"}
+HISTORY_MESSAGE_KEYS = {"role", "text", "ts", "mood", "source", "recovered", "restore_id"}
+RESTORE_KEYS = {"restore_id", "detected_at", "from_seq", "to_seq",
+                "lost_count", "lost_kinds", "diverged"}
 
 
 def assert_state_shape(state):
@@ -69,7 +72,23 @@ def assert_state_shape(state):
     assert all(isinstance(x, str) for x in state["lessons"])
     assert isinstance(state["degraded"], bool)
     assert set(state["memory"]) == {"soul", "backend", "external", "boot"}
-    assert state["plan"] == {"guests": []}
+    # M3B: permanent rollback history (independent of the new-rollback object)
+    assert isinstance(state["rollback_history"], list)
+    for rec in state["rollback_history"]:
+        assert set(rec) == RESTORE_KEYS
+        assert isinstance(rec["lost_kinds"], list)
+        assert isinstance(rec["diverged"], bool)
+    # M3B: the real plan view (masked emails, ledger invite status)
+    plan = state["plan"]
+    assert set(plan) == {"guests", "updated_at", "delivery", "event_year"}
+    assert plan["delivery"] in ("mock", "resend")
+    assert isinstance(plan["event_year"], int) and plan["event_year"] >= 2026
+    assert plan["updated_at"] is None or re.match(TS_RE, plan["updated_at"])
+    for guest in plan["guests"]:
+        assert set(guest) == {"id", "name", "email", "dish", "invite"}
+        assert guest["invite"] is None or set(guest["invite"]) == {"status", "at"}
+        assert guest["invite"] is None or guest["invite"]["status"] in ("done", "started", "failed")
+        assert guest["email"] is None or "***" in guest["email"]
     assert state["family"] == []
 
 
