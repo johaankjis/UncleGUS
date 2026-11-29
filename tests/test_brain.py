@@ -75,7 +75,12 @@ async def test_llm_request_shape(tmp_path):
     payload = seen["payload"]
     assert payload["model"] == "llama3.2"
     assert payload["stream"] is False
-    assert "tools" not in payload
+    # tools default ON in LLM mode (GUS_TOOLS=auto): the registry is sent
+    from gus.tools import tools_schema
+    assert payload["tools"] == tools_schema()
+    assert [t["function"]["name"] for t in payload["tools"]] == [
+        "add_guest", "assign_dish", "remove_guest", "show_plan", "send_invites",
+    ]
     messages = payload["messages"]
     assert messages[0]["role"] == "system"
     assert messages[-1] == {"role": "user", "content": "hello"}

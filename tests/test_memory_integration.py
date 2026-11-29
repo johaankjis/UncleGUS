@@ -380,7 +380,7 @@ def test_history_reload_does_not_drop_a_concurrent_chat(tmp_path):
     class SlowBrain:
         mode, model_name = "canned", None
 
-        async def reply(self, message, mood, body, history, memory=None):
+        async def reply(self, message, mood, body, history, memory=None, gus=None):
             await asyncio.sleep(0.05)
             return f"re: {message}", "canned"
 

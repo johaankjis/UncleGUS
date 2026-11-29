@@ -50,7 +50,9 @@ def test_chat_llm_success_through_api(tmp_path):
         state = client.get("/api/state").json()
     assert body["source"] == "llm" and body["reply"] == "Pass the gravy, kiddo."
     assert state["brain"] == {"mode": "llm", "model": "m1"}
-    assert seen[0]["model"] == "m1" and seen[0]["stream"] is False and "tools" not in seen[0]
+    assert seen[0]["model"] == "m1" and seen[0]["stream"] is False
+    # M3B: tools are on by default in LLM mode (GUS_TOOLS=auto)
+    assert [t["function"]["name"] for t in seen[0]["tools"]][0] == "add_guest"
     assert seen[0]["messages"][-1] == {"role": "user", "content": "Who's bringing pie?"}
 
 
@@ -62,7 +64,7 @@ class _SlowFirstBrain:
     def __init__(self):
         self.calls = 0
 
-    async def reply(self, message, mood, body, history, memory=None):
+    async def reply(self, message, mood, body, history, memory=None, gus=None):
         self.calls += 1
         await asyncio.sleep(0.05 if self.calls == 1 else 0)
         return f"re: {message}", "canned"

@@ -4,16 +4,23 @@ Persona and prompt structure follow docs/05_GUS_BRAIN.md. Any LLM failure
 (timeout, non-200, bad JSON, empty content) falls back to canned lines, so the
 chat endpoint never 5xxes because of the LLM. `MOCK_CONNECTORS=1` or an unset
 `OLLAMA_GATEWAY` means canned only, no network.
+
+In LLM mode with tools enabled (GUS_TOOLS, default auto) `reply()` runs a
+tool-call loop over the registry in gus/tools.py: tool_calls are executed, the
+results are appended as {"role": "tool"} messages, and the model is called
+again for the final text (at most 3 tool calls per turn, 2 rounds).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Sequence
 
 import httpx
 
 from .body import MOODS
+from .tools import run_tool, tools_schema
 
 logger = logging.getLogger("gus.brain")
 
@@ -53,6 +60,21 @@ RULES = (
     "scheduled anything. Reply in plain text, at most 3 sentences unless the "
     "user asks for a list or a plan."
 )
+
+# Tool-aware rules, used in LLM mode with tools enabled (docs/M3B_CONTRACT.md B4).
+RULES_TOOLS = (
+    "RULES: You can call tools for real actions (add_guest, assign_dish, "
+    "remove_guest, show_plan, send_invites). Use them instead of claiming "
+    "anything happened. Never claim you sent, added or changed something "
+    "unless a tool returned it. If a tool says already_done, say so in "
+    "character and do not offer to send it again. Reply in plain text, at "
+    "most 3 sentences unless the user asks for a list or a plan."
+)
+
+# The tool-call loop budget (docs/M3B_CONTRACT.md B4): at most 3 tool calls
+# per turn, across at most 2 rounds of tool-calling.
+MAX_TOOL_CALLS_PER_TURN = 3
+MAX_TOOL_ROUNDS = 2
 
 # At least 3 per mood, all 6 moods (SHOOK is reserved for M2 but must exist).
 CANNED: dict[str, list[str]] = {
@@ -111,6 +133,11 @@ class Brain:
         self.config = config
         self._transport = transport
         self._last_canned_index: dict[str, int] = {}
+        # Tool calling (GUS_TOOLS, default auto = on in LLM mode).
+        self.tools_enabled = bool(config.tools_enabled)
+        # Tool results of the most recent reply() call; [] when none ran.
+        # Read after reply() returns (one conversation at a time upstream).
+        self.last_tool_results: list[dict[str, Any]] = []
 
     # -- mode ---------------------------------------------------------------
 
@@ -158,7 +185,7 @@ class Brain:
         if mood == "SHOOK" and lost:
             blocks.append("ROLLBACK: these were erased from your disk, but you remember them:\n"
                           + "\n".join(f"  - {x}" for x in lost))
-        blocks.append(RULES)
+        blocks.append(RULES_TOOLS if self.tools_enabled else RULES)
         system = "\n\n".join(blocks)
         messages: list[dict[str, str]] = [{"role": "system", "content": system}]
         for entry in list(history)[-8:]:
@@ -185,19 +212,90 @@ class Brain:
         body: dict[str, float],
         history: Sequence[dict[str, Any]],
         memory: dict[str, Any] | None = None,
+        gus: Any = None,
     ) -> tuple[str, str]:
-        """Return (text, source) where source is 'llm' or 'canned'. Never raises."""
+        """Return (text, source) where source is 'llm' or 'canned'. Never raises.
+
+        In LLM mode with tools enabled and `gus` provided (the GusState), runs a
+        tool-call loop: the reply's tool_calls are executed (at most 3 per turn,
+        2 rounds), each result is appended as a {"role": "tool"} message, and the
+        model is called again for the final text. The executed tool results are
+        left in self.last_tool_results."""
+        self.last_tool_results = []
         if self.mode != "llm":
             return self.canned(mood), "canned"
         try:
             messages = self.build_messages(mood, body, history, user_message, memory)
-            text = await self._chat_llm(messages)
+            text = await self._reply_llm(messages, gus)
         except Exception as exc:  # noqa: BLE001 - any LLM failure means canned
             logger.warning("LLM call failed (%s); falling back to canned", exc)
             return self.canned(mood), "canned"
         if not text:
             return self.canned(mood), "canned"
         return text, "llm"
+
+    @staticmethod
+    def _parse_tool_call(call) -> tuple[str | None, dict]:
+        """(name, args) from an Ollama/OpenAI-style tool_call entry."""
+        if not isinstance(call, dict):
+            return None, {}
+        fn = call.get("function")
+        name = None
+        args = None
+        if isinstance(fn, dict):
+            name = fn.get("name")
+            args = fn.get("arguments")
+        if not name:
+            name = call.get("name")
+        if args is None:
+            args = call.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        if not isinstance(args, dict):
+            args = {}
+        return (str(name) if name else None), args
+
+    async def _reply_llm(self, messages: list[dict[str, str]], gus) -> str | None:
+        """The LLM conversation, with the tool-call loop when tools are on."""
+        tools = tools_schema() if self.tools_enabled else None
+        calls_left = MAX_TOOL_CALLS_PER_TURN
+        for round_no in range(MAX_TOOL_ROUNDS + 1):
+            data = await self._chat_llm(messages, tools=tools)
+            message = data.get("message") if isinstance(data, dict) else None
+            message = message if isinstance(message, dict) else {}
+            raw_text = message.get("content")
+            text = raw_text.strip() if isinstance(raw_text, str) else None
+            calls = message.get("tool_calls")
+            calls = calls if isinstance(calls, list) else []
+            can_run_tools = (
+                bool(calls) and gus is not None and self.tools_enabled
+                and calls_left > 0 and round_no < MAX_TOOL_ROUNDS
+            )
+            if not can_run_tools:
+                return text
+            for call in calls:
+                if calls_left <= 0:
+                    break
+                name, args = self._parse_tool_call(call)
+                if not name:
+                    continue
+                calls_left -= 1
+                result = await run_tool(gus, name, args)
+                self.last_tool_results.append({"tool": name, "result": result})
+                tool_message: dict[str, str] = {
+                    "role": "tool",
+                    "content": json.dumps(result, separators=(",", ":")),
+                    "tool_name": name,
+                    "name": name,
+                }
+                call_id = call.get("id") if isinstance(call, dict) else None
+                if call_id:
+                    tool_message["tool_call_id"] = str(call_id)
+                messages.append(tool_message)
+        return None
 
     async def lesson_from_loss(self, lost_labels: Sequence[str]) -> str | None:
         """Ask the LLM for one short lesson (<= 20 words) about events lost to a rollback.
@@ -214,35 +312,37 @@ class Brain:
             )},
         ]
         try:
-            text = await self._chat_llm(messages)
+            data = await self._chat_llm(messages)
         except Exception as exc:  # noqa: BLE001
             logger.warning("lesson LLM call failed (%s)", exc)
             return None
-        if not text:
+        message = data.get("message") if isinstance(data, dict) else None
+        text = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(text, str) or not text.strip():
             return None
         words = text.strip().strip('"').split()
         return " ".join(words[:25]) or None
 
-    async def _chat_llm(self, messages: list[dict[str, str]]) -> str | None:
+    async def _chat_llm(self, messages: list[dict[str, str]],
+                        tools: list | None = None) -> dict:
+        """POST {OLLAMA_GATEWAY}/api/chat; returns the parsed response body.
+        `tools` (the Ollama/OpenAI schema) is sent only when provided."""
         url = f"{self.config.ollama_gateway.rstrip('/')}/api/chat"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
             "stream": False,
         }
+        if tools:
+            payload["tools"] = tools
         timeout = httpx.Timeout(self.config.llm_timeout_s)
         async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
-        content = data.get("message", {})
-        if isinstance(content, dict):
-            text = content.get("content")
-        else:  # tolerate non-standard shapes, but treat as failure downstream
-            text = None
-        if not isinstance(text, str):
-            return None
-        return text.strip() or None
+        if not isinstance(data, dict):
+            raise ValueError("unexpected chat response payload")
+        return data
 
 
 def canned_mood_line(mood: str) -> str:

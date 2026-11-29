@@ -265,50 +265,68 @@ class GusState:
 
     # -- plan + invites (M3B) -----------------------------------------------------
 
-    def plan_view(self) -> dict[str, Any]:
+    def plan_view_sync(self) -> dict[str, Any]:
         """The /api/state.plan + /api/plan shape (masked emails, invite
         status from the durable ledger). Blocking: call via to_thread."""
         return self.plan.view(self.config.delivery, self.event_year)
 
     def refresh_plan(self) -> dict[str, Any]:
         """Recache the plan view after any change (or a memory recovery)."""
-        self._plan_view = self.plan_view()
+        self._plan_view = self.plan_view_sync()
         return self._plan_view
 
-    def add_plan_guest(self, name: str, email: str | None = None,
-                       dish: str | None = None) -> dict[str, Any]:
-        """Add a guest; returns the plan view. Raises PlanFull/PlanDegraded."""
-        self.plan.add_guest(name, email=email, dish=dish)
-        return self.refresh_plan()
+    async def _plan_change(self, work) -> dict[str, Any]:
+        """Run one blocking plan change in a worker thread, then recache."""
+        return await asyncio.to_thread(work)
 
-    def assign_plan_dish(self, guest_ref: str, dish: str | None = None) -> dict[str, Any]:
-        self.plan.assign_dish(guest_ref, dish)
-        return self.refresh_plan()
+    async def plan_view(self) -> dict[str, Any]:
+        """The plan view (async; safe from endpoints, the brain and tools)."""
+        return await asyncio.to_thread(self.plan_view_sync)
 
-    def remove_plan_guest(self, guest_ref: str) -> dict[str, Any]:
-        self.plan.remove_guest(guest_ref)
-        return self.refresh_plan()
+    async def add_plan_guest(self, name: str, email: str | None = None,
+                             dish: str | None = None) -> dict[str, Any]:
+        """Add a guest; returns the plan view. PlanFull/PlanDegraded raise."""
+        def work():
+            self.plan.add_guest(name, email=email, dish=dish)
+            return self.refresh_plan()
+        return await self._plan_change(work)
 
-    def send_invites_now(self) -> dict[str, Any]:
+    async def assign_plan_dish(self, guest_ref: str, dish: str | None = None) -> dict[str, Any]:
+        def work():
+            self.plan.assign_dish(guest_ref, dish)
+            return self.refresh_plan()
+        return await self._plan_change(work)
+
+    async def remove_plan_guest(self, guest_ref: str) -> dict[str, Any]:
+        def work():
+            self.plan.remove_guest(guest_ref)
+            return self.refresh_plan()
+        return await self._plan_change(work)
+
+    async def send_invites_now(self) -> dict[str, Any]:
         """Invite every guest through the once() ledger. Never sends twice."""
-        result = send_invites(self.memory, self.plan, self.mailer,
-                              self.event_year)
-        self.refresh_plan()
-        return result
+        def work():
+            result = send_invites(self.memory, self.plan, self.mailer,
+                                  self.event_year)
+            self.refresh_plan()
+            return result
+        return await self._plan_change(work)
 
-    def actions_view(self) -> dict[str, Any]:
+    async def actions_view(self) -> dict[str, Any]:
         """The durable action ledger, safe fields only (no unmasked data --
         ledger meta/results never contain email addresses)."""
-        recs = self.memory.with_soul(lambda soul: soul.actions())
-        out = []
-        for rec in recs:
-            out.append({
-                key: rec.get(key)
-                for key in ("key", "status", "attempt", "started_at", "done_at",
-                            "failed_at", "error", "result", "meta")
-                if rec.get(key) is not None
-            })
-        return {"actions": out}
+        def work():
+            recs = self.memory.with_soul(lambda soul: soul.actions())
+            out = []
+            for rec in recs:
+                out.append({
+                    key: rec.get(key)
+                    for key in ("key", "status", "attempt", "started_at", "done_at",
+                                "failed_at", "error", "result", "meta")
+                    if rec.get(key) is not None
+                })
+            return {"actions": out}
+        return await asyncio.to_thread(work)
 
 
     # -- state snapshot ------------------------------------------------------
@@ -378,8 +396,10 @@ class GusState:
 
         prompt_history = list(self.history)[-PROMPT_HISTORY_TURNS:]
         reply, source = await self.brain.reply(
-            message, mood, self.vitals, prompt_history, memory=self.memory_context()
+            message, mood, self.vitals, prompt_history, memory=self.memory_context(),
+            gus=self,
         )
+        tool_results = list(getattr(self.brain, "last_tool_results", []))
         self.engine.note_reply()
         # Local journal first, then external memory (spritesoul enforces the order).
         await asyncio.to_thread(self.memory.record_chat, message, reply, mood, source)
@@ -408,7 +428,7 @@ class GusState:
             "reply": reply,
             "source": source,
             "mood": state["mood"],
-            "tool_results": [],
+            "tool_results": tool_results,
             "state": state,
         }
 
@@ -475,14 +495,12 @@ def create_app(
 
     @app.get("/api/plan")
     async def get_plan() -> dict[str, Any]:
-        return await asyncio.to_thread(gus.plan_view)
+        return await gus.plan_view()
 
     @app.post("/api/plan/guests", status_code=201)
     async def post_plan_guest(payload: GuestIn) -> dict[str, Any]:
         try:
-            return await asyncio.to_thread(
-                gus.add_plan_guest, payload.name, payload.email, payload.dish
-            )
+            return await gus.add_plan_guest(payload.name, payload.email, payload.dish)
         except PlanFull as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
         except PlanDegraded as e:
@@ -491,9 +509,7 @@ def create_app(
     @app.post("/api/plan/dishes")
     async def post_plan_dish(payload: DishIn) -> dict[str, Any]:
         try:
-            return await asyncio.to_thread(
-                gus.assign_plan_dish, payload.guest_id, payload.dish
-            )
+            return await gus.assign_plan_dish(payload.guest_id, payload.dish)
         except PlanNotFound as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except PlanDegraded as e:
@@ -502,7 +518,7 @@ def create_app(
     @app.delete("/api/plan/guests/{guest_id}")
     async def delete_plan_guest(guest_id: str) -> dict[str, Any]:
         try:
-            return await asyncio.to_thread(gus.remove_plan_guest, guest_id)
+            return await gus.remove_plan_guest(guest_id)
         except PlanNotFound as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         except PlanDegraded as e:
@@ -511,13 +527,13 @@ def create_app(
     @app.post("/api/invites/send")
     async def post_invites_send() -> dict[str, Any]:
         try:
-            return await asyncio.to_thread(gus.send_invites_now)
+            return await gus.send_invites_now()
         except PlanDegraded as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
 
     @app.get("/api/actions")
     async def get_actions() -> dict[str, Any]:
-        return await asyncio.to_thread(gus.actions_view)
+        return await gus.actions_view()
 
 
     @app.get("/api/health")
