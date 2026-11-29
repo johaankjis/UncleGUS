@@ -224,7 +224,9 @@
   color: var(--c-ink-soft);
 }
 
-.page-inner { max-width: 62ch; }
+/* no max-width in ch units: with missing fonts the ch unit collapses.
+   The parchment pages already constrain the line length. */
+.page-inner { max-width: 100%; }
 .page-inner-stack { display: flex; flex-direction: column; gap: 10px; }
 
 /* page-turn: the old page slides away, the new one settles in */
