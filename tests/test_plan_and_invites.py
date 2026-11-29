@@ -319,7 +319,7 @@ def test_make_mailer_defaults_to_mock(tmp_path):
 def test_delivery_needs_every_authorization_var(tmp_path):
     base = dict(email_mode="resend", email_authorized="yes-send-real-email",
                 resend_gateway="https://gw", from_email="gus@example.com",
-                email_allowlist=("@example.com",))
+                email_allowlist=("@example.com",), mock_connectors=False)
     assert make_config(tmp_path, **base).delivery == "resend"
     # each missing piece alone falls back to mock
     for missing in ("email_mode", "email_authorized", "resend_gateway",
@@ -332,6 +332,30 @@ def test_delivery_needs_every_authorization_var(tmp_path):
         assert make_config(tmp_path, **overrides).delivery == "mock", missing
 
 
+def test_mock_connectors_always_forces_mock_mail(tmp_path, monkeypatch):
+    """F1 safety guard: MOCK_CONNECTORS=1 wins over every real-email variable."""
+    from gus.config import Config
+    from gus.mailer import MockMailer, make_mailer
+
+    armed = dict(email_mode="resend", email_authorized="yes-send-real-email",
+                 resend_gateway="https://gw", from_email="gus@example.com",
+                 email_allowlist=("@example.com",))
+    assert make_config(tmp_path, **armed, mock_connectors=False).delivery == "resend"
+    cfg = make_config(tmp_path, **armed, mock_connectors=True)
+    assert cfg.delivery == "mock"
+    assert isinstance(make_mailer(cfg, memory=None), MockMailer)
+
+    # Same through the real env parsing path.
+    for k, v in {"GUS_EMAIL_MODE": "resend", "GUS_EMAIL_AUTHORIZED": "yes-send-real-email",
+                 "RESEND_GATEWAY": "https://gw", "GUS_FROM_EMAIL": "gus@example.com",
+                 "GUS_EMAIL_ALLOWLIST": "@example.com", "GUS_HOME": str(tmp_path / "h")}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("MOCK_CONNECTORS", "0")
+    assert Config.from_env().delivery == "resend"
+    monkeypatch.setenv("MOCK_CONNECTORS", "1")
+    assert Config.from_env().delivery == "mock"
+
+
 def test_resend_mailer_allowlist_and_request(tmp_path):
     import httpx
 
@@ -339,7 +363,8 @@ def test_resend_mailer_allowlist_and_request(tmp_path):
                       email_authorized="yes-send-real-email",
                       resend_gateway="https://gw.test",
                       from_email="Uncle Gus <gus@example.com>",
-                      email_allowlist=("ray@example.com", "@family.test"))
+                      email_allowlist=("ray@example.com", "@family.test"),
+                      mock_connectors=False)
     assert cfg.delivery == "resend"
     seen = {}
 

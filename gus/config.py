@@ -121,7 +121,10 @@ class Config:
         """`resend` only when EVERY real-email authorization variable is set
         explicitly (GUS_EMAIL_MODE=resend, GUS_EMAIL_AUTHORIZED equal to the
         safety token, RESEND_GATEWAY, GUS_FROM_EMAIL and a non-empty
-        GUS_EMAIL_ALLOWLIST). Anything missing means `mock`: no real mail."""
+        GUS_EMAIL_ALLOWLIST). Anything missing means `mock`: no real mail.
+        MOCK_CONNECTORS=1 always forces `mock`, whatever else is set."""
+        if self.mock_connectors:
+            return "mock"
         if (
             self.email_mode == "resend"
             and self.email_authorized == EMAIL_AUTHORIZED_TOKEN
