@@ -313,6 +313,10 @@ class Run:
         info = self.sprite("info", "-s", a.sprite, check=False)
         self.org = org_from_info(info)  # redacted from every evidence line from now on
         s0 = self.api("/api/state")
+        # The validated soul's journal must exist: its hash proves the restore left it alone.
+        keep_journal = str(Path(a.keep_home) / JOURNAL)
+        keep_hash = self.file_hash(keep_journal)
+        self.data["keep_home"]["sha256_at_wake"] = keep_hash
         self.data["deployed_sha"] = sha or None
         url = re.search(r"https://[\w.-]+\.sprites\.app", info)
         rehearsal = "REHEARSAL" in info.upper()
@@ -324,10 +328,19 @@ class Run:
             "D1",
             bool(sha) and "gus" in svc and mem.get("backend") == "upstash"
             and mem.get("external") is True and s0.get("degraded") is False
-            and mem.get("soul") == a.soul and (url or rehearsal),
+            and mem.get("soul") == a.soul and (url or rehearsal)
+            and keep_hash is not None,
             f"deployed {sha or '?'}; {osrel.strip().splitlines()[0][:100]}; "
             f"gus service listed: {'gus' in svc}; sprites.app URL: {url_state}; "
-            f"memory.soul={mem.get('soul')} (expected {a.soul}); degraded={s0.get('degraded')}")
+            f"memory.soul={mem.get('soul')} (expected {a.soul}); degraded={s0.get('degraded')}; "
+            f"validated journal {keep_journal}: "
+            f"{'present, sha256 ' + keep_hash if keep_hash else 'MISSING'}")
+        if not self.ok():
+            # Abort before anything can change: no chat, no checkpoint, no restore.
+            # (Wrong soul, missing validated journal, or not on the expected Sprite.)
+            self.note("\nABORT: D1 failed. Nothing was changed: no chat, no checkpoint, "
+                      "no restore. Fix the deployment (approval gate A1) and run again.")
+            return False
 
         # read-only context for every later step
         ins0 = self.inspect()
@@ -448,6 +461,7 @@ class Run:
         self.proof(
             "D7",
             bool(post_ids) and len(gone) == len(post_ids) and len(kept) == len(cp_ids)
+            and kh["sha256_before_checkpoint"] is not None
             and kh["sha256_before_checkpoint"] == kh["sha256_after_restore"],
             f"post-checkpoint events erased: {len(gone)}/{len(post_ids)}; "
             f"checkpoint events kept: {len(kept)}/{len(cp_ids)}; "

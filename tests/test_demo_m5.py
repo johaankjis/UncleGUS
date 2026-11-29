@@ -46,6 +46,14 @@ def rehearsal_setup(tmp_path: Path):
     return json.loads(out.stdout), root, env
 
 
+def seed_validated_journal(root: Path) -> None:
+    """The VALIDATED soul's journal on the fake Sprite (D1 requires it to exist)."""
+    keep = root / "home" / ".gus"
+    keep.mkdir(parents=True, exist_ok=True)
+    (keep / "journal.jsonl").write_text(
+        '{"seq": 1, "id": "validated-1", "kind": "chat", "ts": "2026-11-29T00:00:00Z"}\n')
+
+
 def rehearsal_teardown(env: dict) -> None:
     subprocess.run([sys.executable, str(FAKE_SPRITE), "teardown"],
                    env=env, capture_output=True, timeout=60)
@@ -172,6 +180,7 @@ def test_demo_m5_end_to_end_rehearsal(tmp_path):
 def test_demo_m5_plan_only_makes_no_changes(tmp_path):
     setup, root, env = rehearsal_setup(tmp_path)
     try:
+        seed_validated_journal(root)
         evidence = tmp_path / "plan-only.md"
         p = run_demo(setup, env, evidence)  # no --yes-real-restore
         assert p.returncode == 0, p.stdout[-4000:] + "\nSTDERR:\n" + p.stderr[-2000:]
@@ -206,3 +215,41 @@ def test_redact_hides_org_in_restore_output_known_and_unknown():
     # JSON structures: values and keys
     obj = demo_m5.redact_obj({"acme-flyorg-77": ["x acme-flyorg-77 y"]}, None, org)
     assert "acme-flyorg-77" not in str(obj)
+
+
+def _assert_aborted_after_d1(evidence: Path, root: Path, p: subprocess.CompletedProcess, why: str) -> None:
+    assert p.returncode != 0, f"{why}: the demo must fail"
+    data = json.loads(evidence.with_suffix(".json").read_text())
+    assert [pr["id"] for pr in data["proofs"]] == ["D1"], f"{why}: nothing after D1 may run"
+    assert data["proofs"][0]["status"] == "FAIL"
+    assert data["chats"] == [] and data["rest_fallback"] == [], f"{why}: no chat / no REST change"
+    assert data["checkpoint_id"] is None
+    checkpoints = root / "checkpoints"
+    assert not (checkpoints.exists() and any(checkpoints.iterdir())), f"{why}: no checkpoint"
+    assert "ABORT: D1 failed" in evidence.read_text()
+
+
+def test_demo_m5_aborts_on_d1_failure_even_with_yes_real_restore(tmp_path):
+    """Wrong soul (approval gate A1 skipped) -> D1 FAIL -> abort before any change."""
+    setup, root, env = rehearsal_setup(tmp_path)
+    try:
+        seed_validated_journal(root)  # so D1 fails ONLY because of the wrong soul
+        evidence = tmp_path / "wrong-soul.md"
+        p = run_demo(setup, env, evidence, "--yes-real-restore", "--allow-rest-fallback",
+                     "--soul", "gus_not_the_deployed_soul")
+    finally:
+        rehearsal_teardown(env)
+    _assert_aborted_after_d1(evidence, root, p, "wrong soul")
+
+
+def test_demo_m5_fails_when_the_validated_journal_is_missing(tmp_path):
+    """The keep-home journal must exist, or 'untouched' would be proved vacuously."""
+    setup, root, env = rehearsal_setup(tmp_path)
+    try:
+        evidence = tmp_path / "missing-journal.md"
+        p = run_demo(setup, env, evidence, "--yes-real-restore", "--allow-rest-fallback",
+                     "--keep-home", "/home/sprite/.gus-does-not-exist")
+    finally:
+        rehearsal_teardown(env)
+    _assert_aborted_after_d1(evidence, root, p, "missing validated journal")
+    assert "MISSING" in evidence.read_text()

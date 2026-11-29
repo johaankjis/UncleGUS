@@ -33,7 +33,7 @@ python3 scripts/sprite/validate_m3a.py --sprite <any-name> --soul <soul-name> \
     --gateway <upstash-gateway-url> --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --yes-real-restore
 python3 scripts/sprite/demo_m5.py --sprite <any-name> --soul <soul-name> \
     --gus-home /home/sprite/.gus-demo --gateway <upstash-gateway-url> \
-    --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --allow-rest-fallback
+    --sprite-bin scripts/sprite/rehearsal/fake_sprite.py --allow-rest-fallback --yes-real-restore
 scripts/sprite/rehearsal/fake_sprite.py teardown
 ```
 
