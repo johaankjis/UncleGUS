@@ -1,0 +1,635 @@
+{
+  "sprite": "uncle-gus-m3a",
+  "soul": "gus_demo_202611292253",
+  "gus_home": "/home/sprite/.gus-demo",
+  "keep_home": {
+    "journal": "/home/sprite/.gus/journal.jsonl",
+    "sha256_before_checkpoint": "e62b540f004d8b0273c4339aed2d2edf15b2e5060f9d78d4777ac3229a9136b4",
+    "sha256_after_restore": "e62b540f004d8b0273c4339aed2d2edf15b2e5060f9d78d4777ac3229a9136b4",
+    "sha256_at_wake": "e62b540f004d8b0273c4339aed2d2edf15b2e5060f9d78d4777ac3229a9136b4"
+  },
+  "deployed_sha": "e78573cedd105f76cd7d4bdf7bb2a3b46aa568f3",
+  "checkpoint_id": "v26",
+  "event_year": 2026,
+  "chats": [
+    {
+      "step": "D2",
+      "message": "Please add a guest to the Thanksgiving plan: Marigold Pemberton, email marigold@example.com, and she is bringing cranberry sauce.",
+      "reply": "Marigold Pemberton added, her cranberry sauce noted. Invite still pending. Pass the gravy.",
+      "source": "llm",
+      "mood": "GROGGY",
+      "tool_results": [
+        {
+          "tool": "add_guest",
+          "result": {
+            "ok": true,
+            "plan": {
+              "guests": [
+                {
+                  "id": "marigold-pemberton",
+                  "name": "Marigold Pemberton",
+                  "email": "m***@example.com",
+                  "dish": "cranberry sauce",
+                  "invite": null
+                }
+              ],
+              "updated_at": "2026-11-29T22:58:56Z",
+              "delivery": "mock",
+              "event_year": 2026
+            }
+          }
+        }
+      ],
+      "latency_s": 6.408,
+      "seq": 2
+    },
+    {
+      "step": "D4",
+      "message": "Remember this: Marigold is allergic to walnuts, no walnut pie.",
+      "reply": "No walnuts on the pie list, got it. Pass the gravy.",
+      "source": "llm",
+      "mood": "GROGGY",
+      "tool_results": [],
+      "latency_s": 2.207,
+      "seq": 3
+    },
+    {
+      "step": "D5",
+      "message": "Please send the invitations now.",
+      "reply": "Invitations sent to Marigold. All else set. Pass the gravy.",
+      "source": "llm",
+      "mood": "CONTENT",
+      "tool_results": [
+        {
+          "tool": "send_invites",
+          "result": {
+            "ok": true,
+            "delivery": "mock",
+            "results": [
+              {
+                "guest_id": "marigold-pemberton",
+                "name": "Marigold Pemberton",
+                "status": "sent",
+                "at": "2026-11-29T22:59:12Z"
+              }
+            ]
+          }
+        }
+      ],
+      "latency_s": 7.212,
+      "seq": 5
+    },
+    {
+      "step": "D9",
+      "message": "Something got erased. What did I tell you about Marigold?",
+      "reply": "You told me Marigold is allergic to walnuts, so no walnut pie. I remember.",
+      "source": "llm",
+      "mood": "SHOOK",
+      "tool_results": [],
+      "latency_s": 3.613,
+      "seq": 7
+    },
+    {
+      "step": "D10",
+      "message": "Send the invitations again.",
+      "reply": "Already done for Marigold\u2014no second invite. I\u2019m good. Pass the gravy.",
+      "source": "llm",
+      "mood": "GROGGY",
+      "tool_results": [
+        {
+          "tool": "send_invites",
+          "result": {
+            "ok": true,
+            "delivery": "mock",
+            "results": [
+              {
+                "guest_id": "marigold-pemberton",
+                "name": "Marigold Pemberton",
+                "status": "already_done",
+                "at": "2026-11-29T22:59:12Z"
+              }
+            ]
+          }
+        }
+      ],
+      "latency_s": 4.216,
+      "seq": 8
+    }
+  ],
+  "rest_fallback": [],
+  "proofs": [
+    {
+      "id": "D1",
+      "title": "Gus wakes on the real Sprite",
+      "status": "PASS",
+      "detail": "deployed e78573cedd105f76cd7d4bdf7bb2a3b46aa568f3; Linux uncle-gus-m3a 6.12.119-fly #1 SMP PREEMPT_DYNAMIC Wed Nov 25 20:10:41 UTC 2026 x86_64 GNU/Linu; gus service listed: True; sprites.app URL: present (<redacted>); memory.soul=gus_demo_202611292253 (expected gus_demo_202611292253); degraded=False; validated journal /home/sprite/.gus/journal.jsonl: present, sha256 e62b540f004d8b0273c4339aed2d2edf15b2e5060f9d78d4777ac3229a9136b4"
+    },
+    {
+      "id": "D2",
+      "title": "the guest is added through a tool call",
+      "status": "PASS",
+      "detail": "label=llm; tools=['add_guest']; plan guest={'id': 'marigold-pemberton', 'name': 'Marigold Pemberton', 'email': 'm***@example.com', 'dish': 'cranberry sauce', 'invite': None}"
+    },
+    {
+      "id": "D3",
+      "title": "a checkpoint is created; local + external snapshot taken",
+      "status": "PASS",
+      "detail": "version=v26; listed=True; local seqs at checkpoint [1, 2]; external seqs [1, 2]; keep-home sha256 (before) e62b540f004d8b0273c4339aed2d2edf15b2e5060f9d78d4777ac3229a9136b4"
+    },
+    {
+      "id": "D4",
+      "title": "the note is in the local journal and in external memory",
+      "status": "PASS",
+      "detail": "seq 3 id c86f971d20844e7c810911f2ba2c236f; local seqs [1, 2, 3]; external seqs [1, 2, 3]"
+    },
+    {
+      "id": "D5",
+      "title": "the invitations are sent (mock delivery)",
+      "status": "PASS",
+      "detail": "label=llm; delivery=mock; result={'guest_id': 'marigold-pemberton', 'name': 'Marigold Pemberton', 'status': 'sent', 'at': '2026-11-29T22:59:12Z'}"
+    },
+    {
+      "id": "D6",
+      "title": "the ledger records the invite; the mock outbox has exactly 1 entry",
+      "status": "PASS",
+      "detail": "ledger invite:marigold-pemberton:2026: status=done attempt=1 done_at=2026-11-29T22:59:12Z; outbox entries=1; inspector actions=1"
+    },
+    {
+      "id": "D7",
+      "title": "the restore rolls back the demo disk; the validated journal is untouched",
+      "status": "PASS",
+      "detail": "post-checkpoint events erased: 3/3; checkpoint events kept: 2/2; local seqs now [1, 2, 6]; keep-home sha256 e62b540f004d8b0273c4339aed2d2edf15b2e5060f9d78d4777ac3229a9136b4 -> e62b540f004d8b0273c4339aed2d2edf15b2e5060f9d78d4777ac3229a9136b4"
+    },
+    {
+      "id": "D8",
+      "title": "Gus detects the rollback and names the erased events",
+      "status": "PASS",
+      "detail": "boot=ROLLED_BACK mood=SHOOK detected=True lost=[3, 4, 5] (expected [3, 4, 5]); speech='Somebody rewound my evening. I lost 2 chats and 1 action done. I remember.'"
+    },
+    {
+      "id": "D9",
+      "title": "external memory still has the erased events",
+      "status": "PASS",
+      "detail": "erased ids still external: 3/3"
+    },
+    {
+      "id": "D9b",
+      "title": "the reply recalls the walnut allergy (wording check: PASS/WARN, never FAIL)",
+      "status": "PASS",
+      "detail": "reply='You told me Marigold is allergic to walnuts, so no walnut pie. I remember.' (wording check: PASS/WARN, never FAIL)"
+    },
+    {
+      "id": "D10",
+      "title": "the second send is refused: already_done",
+      "status": "PASS",
+      "detail": "label=llm; result={'guest_id': 'marigold-pemberton', 'name': 'Marigold Pemberton', 'status': 'already_done', 'at': '2026-11-29T22:59:12Z'}"
+    },
+    {
+      "id": "D11",
+      "title": "duplicate prevention: done_at identical, attempt still 1, one outbox entry",
+      "status": "PASS",
+      "detail": "done_at 2026-11-29T22:59:12Z == D6 2026-11-29T22:59:12Z; attempt=1; outbox entries=1"
+    },
+    {
+      "id": "D12",
+      "title": "a restart is a clean cold wake: no duplicate rollback report",
+      "status": "PASS",
+      "detail": "boot=COLD_WAKE detected=False mood=GROGGY restores=1 (expected 1) lessons=1 (unchanged: True)"
+    }
+  ],
+  "local_journal": {
+    "before_restore": {
+      "home": "/home/sprite/.gus-demo",
+      "events": [
+        {
+          "seq": 1,
+          "id": "ea0c5e59de404b85bc8ba2b22510e17a",
+          "kind": "plan_guest_added"
+        },
+        {
+          "seq": 2,
+          "id": "12349e185d514462a637884f3eb478f6",
+          "kind": "chat"
+        },
+        {
+          "seq": 3,
+          "id": "c86f971d20844e7c810911f2ba2c236f",
+          "kind": "chat"
+        },
+        {
+          "seq": 4,
+          "id": "5fb5dc6078ea4b11bd8329fb2832fb82",
+          "kind": "action_done"
+        },
+        {
+          "seq": 5,
+          "id": "4ff021e014b64fef89443f302b40f854",
+          "kind": "chat"
+        }
+      ],
+      "seqs": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "synced": 5
+    },
+    "after_restore": {
+      "home": "/home/sprite/.gus-demo",
+      "events": [
+        {
+          "seq": 1,
+          "id": "ea0c5e59de404b85bc8ba2b22510e17a",
+          "kind": "plan_guest_added"
+        },
+        {
+          "seq": 2,
+          "id": "12349e185d514462a637884f3eb478f6",
+          "kind": "chat"
+        },
+        {
+          "seq": 6,
+          "id": "31fdb0d986e34e278dbc4d0942ba9b43",
+          "kind": "rollback_detected"
+        }
+      ],
+      "seqs": [
+        1,
+        2,
+        6
+      ],
+      "synced": 6
+    }
+  },
+  "external_memory": {
+    "before_restore": {
+      "seq_key": "5",
+      "heartbeat": "2026-11-29T22:59:09Z",
+      "boot": "b_08ff37a1",
+      "events": [
+        {
+          "seq": 1,
+          "id": "ea0c5e59de404b85bc8ba2b22510e17a",
+          "kind": "plan_guest_added"
+        },
+        {
+          "seq": 2,
+          "id": "12349e185d514462a637884f3eb478f6",
+          "kind": "chat"
+        },
+        {
+          "seq": 3,
+          "id": "c86f971d20844e7c810911f2ba2c236f",
+          "kind": "chat"
+        },
+        {
+          "seq": 4,
+          "id": "5fb5dc6078ea4b11bd8329fb2832fb82",
+          "kind": "action_done"
+        },
+        {
+          "seq": 5,
+          "id": "4ff021e014b64fef89443f302b40f854",
+          "kind": "chat"
+        }
+      ],
+      "seqs": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "restores": [],
+      "lessons": [],
+      "actions": [
+        {
+          "attempt": 1,
+          "boot_id": "b_08ff37a1",
+          "done_at": "2026-11-29T22:59:12Z",
+          "key": "invite:marigold-pemberton:2026",
+          "meta": {
+            "guest_id": "marigold-pemberton",
+            "name": "Marigold Pemberton"
+          },
+          "result": {
+            "delivery": "mock",
+            "message_id": "mock-7a6642ea-1fa4-4186-92e5-36cac391bfc0"
+          },
+          "started_at": "2026-11-29T22:59:10Z",
+          "status": "done"
+        }
+      ],
+      "docs": {
+        "plan": {
+          "guests": [
+            {
+              "added_at": "2026-11-29T22:58:55Z",
+              "dish": "cranberry sauce",
+              "email": "marigold@example.com",
+              "id": "marigold-pemberton",
+              "name": "Marigold Pemberton"
+            }
+          ],
+          "updated_at": "2026-11-29T22:58:56Z"
+        },
+        "outbox": {
+          "messages": [
+            {
+              "at": "2026-11-29T22:59:11Z",
+              "message_id": "mock-7a6642ea-1fa4-4186-92e5-36cac391bfc0",
+              "subject": "Uncle Gus invites you to Thanksgiving 2026",
+              "to_masked": "m***@example.com"
+            }
+          ]
+        }
+      }
+    },
+    "after_restore": {
+      "seq_key": "6",
+      "heartbeat": "2026-11-29T22:59:32Z",
+      "boot": "b_5adceea8",
+      "events": [
+        {
+          "seq": 1,
+          "id": "ea0c5e59de404b85bc8ba2b22510e17a",
+          "kind": "plan_guest_added"
+        },
+        {
+          "seq": 2,
+          "id": "12349e185d514462a637884f3eb478f6",
+          "kind": "chat"
+        },
+        {
+          "seq": 3,
+          "id": "c86f971d20844e7c810911f2ba2c236f",
+          "kind": "chat"
+        },
+        {
+          "seq": 4,
+          "id": "5fb5dc6078ea4b11bd8329fb2832fb82",
+          "kind": "action_done"
+        },
+        {
+          "seq": 5,
+          "id": "4ff021e014b64fef89443f302b40f854",
+          "kind": "chat"
+        },
+        {
+          "seq": 6,
+          "id": "31fdb0d986e34e278dbc4d0942ba9b43",
+          "kind": "rollback_detected"
+        }
+      ],
+      "seqs": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "restores": [
+        {
+          "restore_id": "r_346337a620ce838c",
+          "detected_at": "2026-11-29T22:59:29Z",
+          "from_seq": 3,
+          "to_seq": 5,
+          "lost_kinds": [
+            "chat",
+            "action_done",
+            "chat"
+          ],
+          "diverged": false
+        }
+      ],
+      "lessons": [
+        "Never send invites before confirming allergies; secure the menu first, then orchestrate the rest."
+      ],
+      "actions": [
+        {
+          "attempt": 1,
+          "boot_id": "b_08ff37a1",
+          "done_at": "2026-11-29T22:59:12Z",
+          "key": "invite:marigold-pemberton:2026",
+          "meta": {
+            "guest_id": "marigold-pemberton",
+            "name": "Marigold Pemberton"
+          },
+          "result": {
+            "delivery": "mock",
+            "message_id": "mock-7a6642ea-1fa4-4186-92e5-36cac391bfc0"
+          },
+          "started_at": "2026-11-29T22:59:10Z",
+          "status": "done"
+        }
+      ],
+      "docs": {
+        "plan": {
+          "guests": [
+            {
+              "added_at": "2026-11-29T22:58:55Z",
+              "dish": "cranberry sauce",
+              "email": "marigold@example.com",
+              "id": "marigold-pemberton",
+              "name": "Marigold Pemberton"
+            }
+          ],
+          "updated_at": "2026-11-29T22:58:56Z"
+        },
+        "outbox": {
+          "messages": [
+            {
+              "at": "2026-11-29T22:59:11Z",
+              "message_id": "mock-7a6642ea-1fa4-4186-92e5-36cac391bfc0",
+              "subject": "Uncle Gus invites you to Thanksgiving 2026",
+              "to_masked": "m***@example.com"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "recovered_conversation": [
+    {
+      "role": "user",
+      "text": "Please add a guest to the Thanksgiving plan: Marigold Pemberton, email marigold@example.com, and she is bringing cranberry sauce.",
+      "ts": "2026-11-29T22:58:59Z",
+      "mood": "GROGGY",
+      "source": null,
+      "seq": 2,
+      "lost": false,
+      "recovered": false,
+      "restore_id": null
+    },
+    {
+      "role": "gus",
+      "text": "Marigold Pemberton added, her cranberry sauce noted. Invite still pending. Pass the gravy.",
+      "ts": "2026-11-29T22:58:59Z",
+      "mood": "GROGGY",
+      "source": "llm",
+      "seq": 2,
+      "lost": false,
+      "recovered": false,
+      "restore_id": null
+    },
+    {
+      "role": "user",
+      "text": "Remember this: Marigold is allergic to walnuts, no walnut pie.",
+      "ts": "2026-11-29T22:59:05Z",
+      "mood": "GROGGY",
+      "source": null,
+      "seq": 3,
+      "lost": true,
+      "recovered": true,
+      "restore_id": "r_346337a620ce838c"
+    },
+    {
+      "role": "gus",
+      "text": "No walnuts on the pie list, got it. Pass the gravy.",
+      "ts": "2026-11-29T22:59:05Z",
+      "mood": "GROGGY",
+      "source": "llm",
+      "seq": 3,
+      "lost": true,
+      "recovered": true,
+      "restore_id": "r_346337a620ce838c"
+    },
+    {
+      "role": "user",
+      "text": "Please send the invitations now.",
+      "ts": "2026-11-29T22:59:15Z",
+      "mood": "GROGGY",
+      "source": null,
+      "seq": 5,
+      "lost": true,
+      "recovered": true,
+      "restore_id": "r_346337a620ce838c"
+    },
+    {
+      "role": "gus",
+      "text": "Invitations sent to Marigold. All else set. Pass the gravy.",
+      "ts": "2026-11-29T22:59:15Z",
+      "mood": "GROGGY",
+      "source": "llm",
+      "seq": 5,
+      "lost": true,
+      "recovered": true,
+      "restore_id": "r_346337a620ce838c"
+    },
+    {
+      "role": "user",
+      "text": "Something got erased. What did I tell you about Marigold?",
+      "ts": "2026-11-29T22:59:38Z",
+      "mood": "SHOOK",
+      "source": null,
+      "recovered": false,
+      "restore_id": null
+    },
+    {
+      "role": "gus",
+      "text": "You told me Marigold is allergic to walnuts, so no walnut pie. I remember.",
+      "ts": "2026-11-29T22:59:42Z",
+      "mood": "SHOOK",
+      "source": "llm",
+      "recovered": false,
+      "restore_id": null
+    }
+  ],
+  "ledger": {
+    "d6": {
+      "key": "invite:marigold-pemberton:2026",
+      "status": "done",
+      "attempt": 1,
+      "started_at": "2026-11-29T22:59:10Z",
+      "done_at": "2026-11-29T22:59:12Z",
+      "result": {
+        "delivery": "mock",
+        "message_id": "mock-7a6642ea-1fa4-4186-92e5-36cac391bfc0"
+      },
+      "meta": {
+        "guest_id": "marigold-pemberton",
+        "name": "Marigold Pemberton"
+      }
+    },
+    "d6_outbox_count": 1
+  },
+  "duplicate_prevention": {
+    "ledger_key": "invite:marigold-pemberton:2026",
+    "done_at_d6": "2026-11-29T22:59:12Z",
+    "done_at_d11": "2026-11-29T22:59:12Z",
+    "attempt": 1,
+    "outbox_count": 1
+  },
+  "real_vs_mock": {
+    "the Fly Sprite (machine, checkpoint, restore)": "REAL infrastructure (Fly Sprite)",
+    "external memory (Upstash via the Sprites connector)": "REAL infrastructure (Upstash Redis through the connector gateway)",
+    "the brain (Ollama Cloud)": "REAL (LLM mode, model gpt-oss:20b)",
+    "email delivery": "MOCK: MockMailer (outbox document in the soul); real email stays impossible",
+    "tool calls in this run": "REAL LLM tool calls"
+  },
+  "rehearsal": false,
+  "checkpoint_snapshot": {
+    "local": {
+      "home": "/home/sprite/.gus-demo",
+      "events": [
+        {
+          "seq": 1,
+          "id": "ea0c5e59de404b85bc8ba2b22510e17a",
+          "kind": "plan_guest_added"
+        },
+        {
+          "seq": 2,
+          "id": "12349e185d514462a637884f3eb478f6",
+          "kind": "chat"
+        }
+      ],
+      "seqs": [
+        1,
+        2
+      ],
+      "synced": 2
+    },
+    "external": {
+      "seq_key": "2",
+      "heartbeat": "2026-11-29T22:58:58Z",
+      "boot": "b_08ff37a1",
+      "events": [
+        {
+          "seq": 1,
+          "id": "ea0c5e59de404b85bc8ba2b22510e17a",
+          "kind": "plan_guest_added"
+        },
+        {
+          "seq": 2,
+          "id": "12349e185d514462a637884f3eb478f6",
+          "kind": "chat"
+        }
+      ],
+      "seqs": [
+        1,
+        2
+      ],
+      "restores": [],
+      "lessons": [],
+      "actions": [],
+      "docs": {
+        "plan": {
+          "guests": [
+            {
+              "added_at": "2026-11-29T22:58:55Z",
+              "dish": "cranberry sauce",
+              "email": "marigold@example.com",
+              "id": "marigold-pemberton",
+              "name": "Marigold Pemberton"
+            }
+          ],
+          "updated_at": "2026-11-29T22:58:56Z"
+        },
+        "outbox": null
+      }
+    }
+  }
+}
