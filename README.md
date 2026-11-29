@@ -1,97 +1,101 @@
-# Uncle Gus 🦃
+# Uncle Gus
 
 **Roll back the machine, not the memory.**
 
-Uncle Gus is a Thanksgiving planning agent on [Fly.io Sprites](https://fly.io/sprites) who treats his computer as his body and keeps his memory outside it. Restore his Sprite to an old checkpoint and he wakes up knowing exactly what you erased. He keeps the lesson, and he won't send Grandma the invite twice.
+Uncle Gus is a Thanksgiving planning agent that runs on a [Fly.io Sprite](https://fly.io/sprites). He treats the Sprite as his body (disk = stomach, CPU = temper) and keeps his memory **outside** the body in Upstash Redis through the reusable [`spritesoul`](spritesoul/) library. Restore his Sprite to an old checkpoint and he wakes up knowing exactly what was erased — he keeps the lessons and never repeats a real-world action (the dinner invite is sent exactly once, even across a rollback).
 
 ```
  DISK (body)   e1 ── e2 ── e3 ── [checkpoint] ── e4 ── e5     restore ──►  e1 ── e2 ── e3
  REDIS (soul)  e1 ── e2 ── e3 ── e4 ── e5                     (never rewinds)
-                                                     => "I remember e4 and e5."
+                                                      => "I remember e4 and e5."
 ```
 
-> GIF of the rewind moment goes here.
+Built for Fly.io Hacksgiving 2026. Sprites connectors used: **Upstash Redis** (memory) and **Ollama Cloud** (the brain). *No screen recording is embedded here — the exact recording procedure is in [`docs/DEMO_RECORDING_RUNBOOK.md`](docs/DEMO_RECORDING_RUNBOOK.md).*
 
-Built for Fly.io Hacksgiving 2026. Connectors: Ollama Cloud, Upstash Redis, Pushover, Resend.
+## Architecture
 
-* Project docs for humans and coding agents: [`AGENTS.md`](AGENTS.md) and [`docs/`](docs/00_INDEX.md)
-* The reusable memory library: [`spritesoul`](docs/03_SPRITE_SOUL.md)
+```
+        browser (canvas room, chat, memory & planning books)
+            │  GET /api/state, POST /api/chat, /api/plan*, /api/invites/send, /api/actions
+┌───────────▼──────────────── SPRITE ────────────────────────┐
+│  FastAPI app (gus.main)                                    │
+│   body.py     vitals (CPU/disk/pantry) -> mood             │
+│   brain.py    Ollama chat API call + tool loop             │
+│   tools.py    add_guest / assign_dish / remove_guest /     │
+│               show_plan / send_invites                     │
+│   memory.py   spritesoul adapter  ──► Upstash via gateway  │
+│   invites.py  every side effect through soul.once()        │
+│   journal     /home/sprite/.gus/journal.jsonl (rolls back) │
+└────────────────────────┬───────────────────────────────────┘
+                         │ Sprites gateway (keys live here, never on the Sprite)
+              ┌──────────┴──────────┐
+              ▼                     ▼
+       Upstash Redis          Ollama Cloud
+       (the SOUL, never       (the brain, gpt-oss:20b
+        rolls back)            via GUS_MODEL)
+```
 
-## Run it locally (M1)
+* Memory that survives rollback: [`spritesoul/`](spritesoul/) — library docs in [`docs/03_SPRITE_SOUL.md`](docs/03_SPRITE_SOUL.md).
+* Full system: [`docs/02_ARCHITECTURE.md`](docs/02_ARCHITECTURE.md).
 
-No credentials or network services needed. Python 3.11+.
+## Quick start (local, no credentials)
+
+Python 3.11+:
 
 ```bash
-python3 -m venv .venv            # if ensurepip is missing: python3 -m venv --without-pip .venv
-                                 #   && curl -sS https://bootstrap.pypa.io/get-pip.py | .venv/bin/python -
+python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 MOCK_CONNECTORS=1 .venv/bin/uvicorn gus.main:app --host 0.0.0.0 --port 8080
 ```
 
-Open <http://localhost:8080>. Gus answers with canned lines in his current mood.
+Open <http://localhost:8080>. Gus answers with canned lines in his current mood; memory runs on a local JSON file outside `GUS_HOME`, so the rollback demo also works offline (`scripts/demo_local_rollback.sh`). Point `OLLAMA_GATEWAY` at any Ollama-compatible server to get the LLM brain (see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) for the full command list).
 
-**Real LLM (optional):** point Gus at any Ollama-compatible server:
+## Real-infrastructure demo
 
-```bash
-OLLAMA_GATEWAY=http://localhost:11434 GUS_MODEL=llama3.2 .venv/bin/uvicorn gus.main:app --port 8080
+Follow [`docs/REPRODUCE.md`](docs/REPRODUCE.md): preflight the Upstash and Ollama connectors, deploy one exact commit with `scripts/sprite/deploy.sh`, then run the demo script against the real Sprite — `scripts/sprite/demo_m5.py` walks the full story: checkpoint → chat → real `sprite restore` → rollback detection → duplicate-invite prevention (D1–D12 proofs).
+
+## SpriteSoul as a library
+
+```python
+from spritesoul import FakeRedis, Soul
+
+soul = Soul("my-agent", "/home/sprite/.my-agent", FakeRedis())
+result = soul.reconcile()          # NEWBORN / COLD_WAKE / ROLLED_BACK / RESYNC / REINCARNATED / DEGRADED
+if result.kind == "ROLLED_BACK":
+    print("lost:", [e.kind for e in result.lost_events])
+with soul.once("invite:guest:2026") as act:
+    if act.should_run:
+        send_email(...)
+        act.done({"message_id": "..."})   # ledger in the store: never sends twice
 ```
 
-On a Sprite, `OLLAMA_GATEWAY` is the Sprites gateway URL for the Ollama Cloud connector (no keys on the machine). If the LLM is down or slow, Gus falls back to canned lines.
+See [`docs/03_SPRITE_SOUL.md`](docs/03_SPRITE_SOUL.md) for the full API.
 
-**Make his mood change** (real machine signals, from another terminal):
-
-```bash
-scripts/argue.sh                  # pegs every core for 40s  -> HEATED (temper)
-DISH_SIZE=400M scripts/feed_gus.sh  # fills ~/.gus/pantry      -> STUFFED (stomach)
-scripts/burp.sh                   # empties the pantry
-```
-
-Leave him alone for 4 minutes and he gets DROWSY; say anything to wake him. Tunables (`GUS_DROWSY_AFTER`, `GUS_STOMACH_BYTES`, ...) are listed in [`docs/M1_CONTRACT.md`](docs/M1_CONTRACT.md).
-
-UI without a backend: serve `web/` statically and open `index.html?mock=1`.
-
-**Tests:**
+## Tests
 
 ```bash
-.venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q     # backend
-node --test web/tests/            # frontend logic
+.venv/bin/python -m pytest -q          # backend (spritesoul + gus)
+node --test web/tests/                 # frontend logic
+node scripts/web_build.mjs --check     # web/build.json freshness
 ```
 
-## Memory that survives rollback (M2)
+## Repo map
 
-Gus keeps a seq-numbered journal on his disk (`GUS_HOME/journal.jsonl`) **and** in external memory, via the
-reusable [`spritesoul`](spritesoul/README.md) library. On every boot he reconciles the two: if his disk is
-behind his memory, someone restored a checkpoint, and he knows exactly which events were erased. He gets
-SHOOK, names what was lost, writes himself a lesson, and still remembers the erased conversations.
+| Path | What it is |
+|---|---|
+| `spritesoul/` | The reusable memory library (pure Python, no Gus code) |
+| `gus/` | FastAPI app: body sensor, brain, tools, invites, memory adapter |
+| `web/` | Canvas 2D pixel-art room + books UI (plain ES modules, no build) |
+| `scripts/sprite/` | deploy, preflights, rehearsal, validation & demo scripts |
+| `docs/` | Contracts, runbooks, evidence |
 
-External memory backend:
+## What is real vs. mocked
 
-* **Local (default, no credentials):** a JSON file next to, never inside, `GUS_HOME`
-  (`~/.gus-external-memory.json`). Restoring `GUS_HOME` doesn't touch it.
-* **On a Sprite:** set `REDIS_GATEWAY` to the Upstash connector's Sprites gateway URL (and `MOCK_CONNECTORS=0`).
+| Component | Status |
+|---|---|
+| Sprite checkpoint/restore, Upstash memory, rollback detection | **Real** (live Fly Sprite, real Upstash via the Sprites gateway) |
+| LLM brain | **Real** Ollama Cloud connector (canned fallback when down) |
+| Email | **Mock** (`MockMailer` writes a "mock outbox" document in the soul; the Resend path exists but is disabled unless all five `GUS_EMAIL_*`/`RESEND_*` variables are set deliberately) |
+| Pushover / Resend notifications | **Not implemented** (mentioned in early plans, no code) |
 
-If external memory is unreachable, Gus runs **degraded**: he keeps chatting, journals locally, says he
-can't quite remember, and resyncs automatically when the store comes back.
-
-**Reproduce a rollback locally (simulated):**
-
-```bash
-scripts/demo_local_rollback.sh       # boot, chat, checkpoint, chat, restore, reboot, reboot
-```
-
-or by hand against a running Gus:
-
-```bash
-scripts/sim_rollback.sh checkpoint   # copy GUS_HOME aside        (~ sprite checkpoint create)
-#   ... chat with Gus ...
-#   stop Gus
-scripts/sim_rollback.sh restore      # put the old disk back       (~ sprite restore <id>)
-#   start Gus: he is SHOOK and the memory panel lists what was erased
-```
-
-**On a real Fly Sprite (M3A):** follow [`docs/M3A_SPRITE_VALIDATION.md`](docs/M3A_SPRITE_VALIDATION.md) (preflight, `scripts/sprite/deploy.sh`, `scripts/sprite/validate_m3a.py`).
-
-> **Simulated vs real.** The local demo copies a directory; it validates reconciliation logic, not Fly
-> infrastructure. The real check is `sprite checkpoint create` / `sprite restore` on a Sprite with
-> `REDIS_GATEWAY` pointing at Upstash (see `docs/10_SPRITES_OPS.md`), which has not been run yet.
+No license file exists in this repository yet.

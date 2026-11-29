@@ -60,3 +60,9 @@
 3. `02_ARCHITECTURE.md`
 4. The component doc for your task
 5. `12_ROADMAP.md` to pick the next unchecked item
+
+## Release documentation (M5)
+
+* [`REPRODUCE.md`](REPRODUCE.md) — exact commands: local run, tests, offline rehearsal, real Sprite deploy, demo
+* [`DEMO_RECORDING_RUNBOOK.md`](DEMO_RECORDING_RUNBOOK.md) — shot list for the screen recording
+* [`M5_CONTRACT.md`](M5_CONTRACT.md) — the frozen M5 contract (demo soul isolation, `demo_m5.py` proofs D1–D12)
