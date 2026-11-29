@@ -56,14 +56,23 @@ def _wait_http(url: str, tries: int = 100) -> None:
     raise SystemExit(f"{url} did not come up")
 
 
+def _python() -> str:
+    """A python that can run Gus (uvicorn): the repo venv, else $FAKE_PYTHON,
+    else the interpreter running this script (a checkout may have no .venv)."""
+    venv_py = REPO / ".venv/bin/python"
+    if venv_py.exists():
+        return str(venv_py)
+    return os.environ.get("FAKE_PYTHON") or sys.executable
+
+
 def start_gus() -> None:
     c = cfg()
     env = dict(os.environ, MOCK_CONNECTORS="0", REDIS_GATEWAY=c.get("gateway", GATEWAY), SOUL_NAME=c["soul"],
-               GUS_HOME=str(HOME / ".gus"), REDIS_PIPELINE=c.get("pipeline", "auto"),
+               GUS_HOME=str(c.get("gus_home", HOME / ".gus")), REDIS_PIPELINE=c.get("pipeline", "auto"),
                GUS_GROGGY_S="0")
     env.pop("OLLAMA_GATEWAY", None)
     log = open(ROOT / "gus.log", "a")
-    p = subprocess.Popen([str(REPO / ".venv/bin/python"), "-m", "uvicorn", "gus.main:app",
+    p = subprocess.Popen([_python(), "-m", "uvicorn", "gus.main:app",
                           "--host", "127.0.0.1", "--port", "8080", "--log-level", "warning"],
                          cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
     (ROOT / "gus.pid").write_text(str(p.pid))
@@ -92,8 +101,11 @@ def setup(args: list[str]) -> None:
     shutil.copy(REPO / "scripts/sprite/soul_inspect.py", HOME / "soul_inspect.py")
     soul = f"gus_rehearsal_{int(time.time())}"
     gateway = GATEWAY + ("/v1/gateway/upstash/rehearsal" if "--connector" in args else "")
-    CFG.write_text(json.dumps({"soul": soul, "pipeline": "auto", "n": 0, "gateway": gateway}))
-    up = subprocess.Popen([str(REPO / ".venv/bin/python"), str(Path(__file__).with_name("fake_upstash.py")),
+    # A demo run uses a separate GUS_HOME (contract docs/M5_CONTRACT.md §1); unset = the old default.
+    gus_home = os.environ.get("FAKE_GUS_HOME") or str(HOME / ".gus")
+    CFG.write_text(json.dumps({"soul": soul, "pipeline": "auto", "n": 0, "gateway": gateway,
+                               "gus_home": gus_home}))
+    up = subprocess.Popen([_python(), str(Path(__file__).with_name("fake_upstash.py")),
                            "--port", str(UP_PORT), "--data", str(ROOT / "upstash.json"), *args],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     (ROOT / "upstash.pid").write_text(str(up.pid))

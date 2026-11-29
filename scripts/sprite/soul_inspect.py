@@ -7,7 +7,9 @@ Prints one JSON object:
   local:    seqs + ids from <home>/journal.jsonl, the synced watermark
   external: seq key, event seqs + ids + kinds (soul:<name>:events), restores, lessons
 External memory is read through the Sprites gateway with single-command REST calls
-(read-only commands: GET HGETALL LRANGE). Standard library only. Wire as in
+(read-only commands: GET HGETALL HGET LRANGE). Also reports the durable action
+ledger (soul:<name>:actions) and the plan + outbox documents (soul:<name>:docs).
+Standard library only. Wire as in
 spritesoul.UpstashRedis wire="auto": path-style (POST {gw}/<cmd>/<arg>/...) for a
 /v1/gateway/ URL (the Fly connector rejects the JSON wire and HKEYS), else the JSON
 wire (POST {gw}/ with ["CMD", ...]); --wire overrides.
@@ -73,6 +75,37 @@ def local_view(home: Path) -> dict:
     return {"home": str(home), "events": events, "seqs": [e["seq"] for e in events], "synced": synced}
 
 
+def _hgetall(gateway: str, key: str) -> list[tuple[str, str]]:
+    flat = cmd(gateway, "HGETALL", key) or []
+    return list(flat.items()) if isinstance(flat, dict) else list(zip(flat[::2], flat[1::2]))
+
+
+def actions_view(gateway: str, soul: str) -> list:
+    """The durable action ledger (soul:<name>:actions), parsed records."""
+    actions = []
+    for field, raw in _hgetall(gateway, f"soul:{soul}:actions"):
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            rec = {"key": field, "status": "unparsable"}
+        if isinstance(rec, dict):
+            actions.append(rec)
+    actions.sort(key=lambda r: (str(r.get("started_at") or ""), str(r.get("key") or "")))
+    return actions
+
+
+def docs_view(gateway: str, soul: str) -> dict:
+    """The plan and outbox documents (soul:<name>:docs), or None per name."""
+    docs = {}
+    for name in ("plan", "outbox"):
+        raw = cmd(gateway, "HGET", f"soul:{soul}:docs", name)
+        try:
+            docs[name] = json.loads(raw) if raw else None
+        except ValueError:
+            docs[name] = None
+    return docs
+
+
 def external_view(gateway: str, soul: str) -> dict:
     k = f"soul:{soul}:"
     flat = cmd(gateway, "HGETALL", k + "events") or []
@@ -94,6 +127,8 @@ def external_view(gateway: str, soul: str) -> dict:
         "seqs": seqs,
         "restores": restores,
         "lessons": cmd(gateway, "LRANGE", k + "lessons", "0", "-1") or [],
+        "actions": actions_view(gateway, soul),
+        "docs": docs_view(gateway, soul),
     }
 
 

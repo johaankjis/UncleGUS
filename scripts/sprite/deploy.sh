@@ -8,6 +8,7 @@
 # Ships the code with `git archive` + `sprite file push` (no git push needed); the
 # tarball carries DEPLOYED_SHA so the Sprite can report exactly what runs.
 # Optional env: REDIS_WIRE (auto|path|json), REDIS_PIPELINE (auto|on|off), SPRITE_BIN,
+#               GUS_HOME (passed to install_on_sprite.sh ONLY when set; default /home/sprite/.gus),
 #               OLLAMA_GATEWAY + GUS_MODEL (both, or neither: Gus's LLM brain via the Ollama connector;
 #               run preflight_ollama.py on the Sprite first), GUS_LLM_TIMEOUT (seconds),
 #               GUS_EVENT_YEAR (invite keys default 2026), GUS_TOOLS (auto|on|off, default auto),
@@ -35,7 +36,7 @@ tar -rf "$WORK/app.tar" -C "$WORK" DEPLOYED_SHA
 gzip -9 "$WORK/app.tar"
 ls -l "$WORK/app.tar.gz"
 
-for v in "$REDIS_GATEWAY" "$SOUL_NAME" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${GUS_LLM_TIMEOUT:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}" "${GUS_EVENT_YEAR:-}" "${GUS_TOOLS:-}"; do
+for v in "$REDIS_GATEWAY" "$SOUL_NAME" "${GUS_HOME:-}" "${OLLAMA_GATEWAY:-}" "${GUS_MODEL:-}" "${GUS_LLM_TIMEOUT:-}" "${REDIS_WIRE:-}" "${REDIS_PIPELINE:-}" "${GUS_EVENT_YEAR:-}" "${GUS_TOOLS:-}"; do
   case "$v" in *,*) echo "env value contains a comma (sprite exec --env is comma-separated): $v" >&2; exit 2 ;; esac
 done
 # Helper scripts come from the same commit as the app, not from the working tree.
@@ -62,8 +63,9 @@ echo "== install + register service"
 ENVS="REDIS_GATEWAY=${REDIS_GATEWAY},SOUL_NAME=${SOUL_NAME},REDIS_WIRE=${REDIS_WIRE:-auto},REDIS_PIPELINE=${REDIS_PIPELINE:-auto},GUS_RESET=${GUS_RESET:-0}"
 if [ -n "${OLLAMA_GATEWAY:-}" ]; then ENVS="${ENVS},OLLAMA_GATEWAY=${OLLAMA_GATEWAY},GUS_MODEL=${GUS_MODEL}"; fi
 if [ -n "${GUS_LLM_TIMEOUT:-}" ]; then ENVS="${ENVS},GUS_LLM_TIMEOUT=${GUS_LLM_TIMEOUT}"; fi
-# Passed through ONLY when set (defaults: event year 2026, tools auto).
+# Passed through ONLY when set (defaults: event year 2026, tools auto, GUS_HOME /home/sprite/.gus).
 if [ -n "${GUS_EVENT_YEAR:-}" ]; then ENVS="${ENVS},GUS_EVENT_YEAR=${GUS_EVENT_YEAR}"; fi
 if [ -n "${GUS_TOOLS:-}" ]; then ENVS="${ENVS},GUS_TOOLS=${GUS_TOOLS}"; fi
+if [ -n "${GUS_HOME:-}" ]; then ENVS="${ENVS},GUS_HOME=${GUS_HOME}"; fi
 "$SPRITE_BIN" exec -s "$SPRITE" --no-stdin --env "$ENVS" -- bash /home/sprite/install_on_sprite.sh
 echo "deployed $SHA to $SPRITE (soul: $SOUL_NAME)"
