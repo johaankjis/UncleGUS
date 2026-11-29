@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .actions import Action, actions as _actions_impl, get_doc as _get_doc_impl
+from .actions import once as _once_impl, put_doc as _put_doc_impl
 from .events import (
     Event,
     append_journal,
@@ -287,6 +289,34 @@ class Soul:
             if isinstance(rec, dict):
                 out.append(rec)
         return out
+
+    # -- idempotent actions + documents (see actions.py) -------------------------
+
+    def once(self, key, meta=None) -> Action:
+        """The idempotent action guard: claim ``key`` in the durable ledger.
+
+        ``with soul.once(k) as act:`` -- run the side effect only when
+        ``act.should_run`` is True, then ``act.done(result)`` (or
+        ``act.fail(error)``). A ``done`` record can never run again, even
+        after a checkpoint restore: the ledger lives only in the store.
+        Fails closed (``should_run`` False, status ``unavailable``) when
+        the store is unreachable or the soul is degraded. Raises ValueError
+        for a key that is not path-safe ([A-Za-z0-9_.:-]{1,128}).
+        """
+        return _once_impl(self, key, meta)
+
+    def actions(self) -> list:
+        """All action-ledger records, oldest first; [] when unavailable."""
+        return _actions_impl(self)
+
+    def get_doc(self, name):
+        """A small JSON document by name, or None when missing/unavailable."""
+        return _get_doc_impl(self, name)
+
+    def put_doc(self, name, value) -> bool:
+        """Store a small JSON document; False when the store is unavailable."""
+        return _put_doc_impl(self, name, value)
+
 
     # -- reconcile -----------------------------------------------------------------
 

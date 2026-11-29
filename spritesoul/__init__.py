@@ -13,12 +13,14 @@ Gus is the demo; this library is the product. It contains nothing
 Gus-specific: stdlib + httpx only.
 """
 
+from .actions import Action
 from .events import Event
 from .store import FakeRedis, SoulUnavailable, UpstashRedis
 from .soul import ReconcileResult, Soul
 
 __all__ = [
     "Soul",
+    "Action",
     "FakeRedis",
     "UpstashRedis",
     "Event",
