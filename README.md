@@ -36,7 +36,7 @@ The memory layer is a small reusable Python library, [`spritesoul`](spritesoul/)
 
 **[▶ Watch on YouTube: Uncle Gus — Roll Back the Machine, Not the Memory](https://youtu.be/XksJAykiFkk)** (2 min 38 s)
 
-The video was recorded on real infrastructure: a Fly Sprite, a real checkpoint and `sprite restore`, Upstash and Ollama Cloud. Email is the one mock (see [Real vs. simulated](#-real-vs-simulated)).
+The video was recorded on real infrastructure: a Fly Sprite, a real checkpoint and `sprite restore`, Upstash and Ollama Cloud. Email delivery is the one mocked service (see [Real vs. simulated](#-real-vs-simulated)).
 
 ## Why this exists
 
@@ -129,13 +129,13 @@ Rollback detection protects memory; the ledger protects **the outside world**.
 
 ```python
 with soul.once("invite:bartholomew-finch:2026") as act:
-    if act.should_run:                 # atomically claimed in Upstash (HSETNX)
+    if act.should_run:                 # write-once claim in Upstash (atomic)
         mailer.send(...)               # the side effect happens at most once
         act.done({"message_id": ...})  # status=done, done_at, attempt=1
     # otherwise: already_done, so Gus says "already sent earlier — no second mail"
 ```
 
-* **The claim lives in Upstash, not on the disk**, so restoring the disk cannot "un-send" an invitation.
+* **The claim lives in Upstash, not on the disk**, so restoring the disk cannot "un-send" an invitation. It is write-once and atomic: `HSETNX` on Redis, or a `SET … NX` content-hash claim through the Sprites connector gateway, which does not allow `HSETNX`.
 * **`once()` fails closed.** If external memory is unreachable, the action does not run.
 * The second `send_invites` after a restore returns `already_done`, with the *original* `done_at`, `attempt` still 1, and no new outbox entry.
 
@@ -174,7 +174,7 @@ When the LLM is unreachable, Gus falls back to canned in-character lines. The lo
 | Layer | Technology |
 |---|---|
 | Body (compute) | Fly.io Sprites: a persistent VM with checkpoint/restore; Gus runs as a Sprite service |
-| Soul (memory) | Upstash Redis through the Sprites connector gateway (REST, pipeline wire) |
+| Soul (memory) | Upstash Redis REST through the Sprites connector gateway (path wire, one command per request) |
 | Brain | Ollama Cloud `gpt-oss:20b` with native tool calling, through the Sprites connector gateway |
 | Backend | Python 3.11+, FastAPI, Uvicorn, httpx |
 | Memory library | [`spritesoul`](spritesoul/): pure Python, no Gus code, with fake/REST/gateway stores |
@@ -197,7 +197,7 @@ Open <http://localhost:8080>. Offline, Gus answers with canned lines, and memory
 scripts/demo_local_rollback.sh      # boot → chat → checkpoint → chat → restore → Gus is SHOOK and names what was erased
 ```
 
-To try the UI without a backend, use `http://localhost:8080/?mock=1`: keys `1`–`6` switch moods and `r` triggers a rewind.
+To try the UI with everything mocked client-side, use `http://localhost:8080/?mock=1`: keys `1`–`6` switch moods and `r` triggers a rewind.
 
 ## ☁️ Deploy to a Fly.io Sprite
 
