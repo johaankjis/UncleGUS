@@ -14,3 +14,4 @@ import './movement.test.mjs';
 import './family.test.mjs';
 import './utterance.test.mjs';
 import './dialogue.test.mjs';
+import './asset_loader.test.mjs';

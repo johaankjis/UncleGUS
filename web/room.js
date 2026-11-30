@@ -15,6 +15,7 @@ import {
   RAY_STRIDE,
   WAKING_MS,
 } from './scene/movement.js';
+import { ASSET_RETRY, assetRetryDelay, createAssetLoader } from './asset_loader.js';
 
 export const PIE_STAGES = 8; // Stages 0..7 (0 = full pie, 7 = empty crumbs)
 // pie.jpeg is not drawn in eating order: frame 5 is the whole pie cut into slices and
@@ -719,6 +720,11 @@ export function createRoomRenderer({
   onEffectChange = null,
   spritesBaseUrl = 'assets/sprites',
   movementSeed = null,
+  onAssetStatus = null,
+  // Injectable for tests; in the browser these are Image and the window timers.
+  createImage = typeof Image !== 'undefined' ? () => new Image() : null,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
 } = {}) {
   if (!canvas || typeof canvas.getContext !== 'function') {
     return {
@@ -728,6 +734,7 @@ export function createRoomRenderer({
       getAtlas: () => DEFAULT_ATLAS,
       getHotspotRects: () => getRoomHotspotRects({}, DEFAULT_ATLAS),
       getGusHeadAnchor: () => getGusHeadAnchor({}, DEFAULT_ATLAS),
+      getAssetStatus: () => ({ ready: true, gated: false, phase: 'ready', attempts: 0, lastError: null, rewindPending: false, assets: {} }),
       destroy() {},
     };
   }
@@ -778,12 +785,76 @@ export function createRoomRenderer({
   // M4D: sprites and the atlas are fetched under the same build id as this module.
   const assetQuery = assetVersionQuery();
 
+  // M6 hotfix: every sprite goes through the retrying loader. `images[key]` is only set
+  // once the image has really decoded, so the existing `complete && naturalWidth` guards
+  // skip a sprite that is still loading or retrying.
+  //
+  // Loading gate: until room.png is ready NOTHING is drawn over the blank fill (no
+  // floating characters / props / occluders), the scene shows its loading screen, and a
+  // rollback rewind or notebook recall that arrives meanwhile is deferred, not lost.
+  const gated = typeof createImage === 'function';
+  let pendingRewind = false;
+  let pendingRecallReason = null;
+
+  function isRoomReady() {
+    return !gated || loader.isReady('room');
+  }
+
+  function getAssetStatus() {
+    const roomEntry = loader ? loader.entry('room') : null;
+    const ready = isRoomReady();
+    let phase = 'ready';
+    if (!ready) {
+      if (roomEntry && roomEntry.phase === 'slow') phase = 'stalled';
+      else phase = roomEntry && (roomEntry.attempts > 1 || roomEntry.lastError) ? 'retrying' : 'loading';
+    }
+    return {
+      ready,
+      gated,
+      phase, // 'loading' | 'retrying' | 'stalled' (slow periodic retry) | 'ready'
+      attempts: roomEntry ? roomEntry.attempts : 0,
+      lastError: roomEntry ? roomEntry.lastError : null,
+      rewindPending: pendingRewind,
+      assets: loader ? loader.status() : {},
+    };
+  }
+
+  function emitAssetStatus() {
+    if (typeof onAssetStatus !== 'function') return;
+    try { onAssetStatus(getAssetStatus()); } catch {}
+  }
+
+  function onRoomReady() {
+    // Play what was held back while the loading screen covered the room.
+    if (pendingRewind) {
+      pendingRewind = false;
+      triggerVhsRewind(Date.now());
+    }
+    if (pendingRecallReason) {
+      const reason = pendingRecallReason;
+      pendingRecallReason = null;
+      triggerMemoryRecall(reason, Date.now());
+    }
+  }
+
+  const loader = gated
+    ? createAssetLoader({
+        createImage,
+        setTimer,
+        clearTimer,
+        onChange(key, entry) {
+          if (isDestroyed) return;
+          if (entry.state === 'ready') images[key] = loader.get(key);
+          if (key !== 'room') return;
+          if (entry.state === 'ready') onRoomReady();
+          emitAssetStatus();
+        },
+      })
+    : null;
+
   function loadImage(key, filename) {
-    if (typeof Image === 'undefined') return;
-    const img = new Image();
-    img.decoding = 'async';
-    img.src = `${spritesBaseUrl}/${filename}${assetQuery}`;
-    images[key] = img;
+    if (!loader) return;
+    loader.load(key, `${spritesBaseUrl}/${filename}${assetQuery}`);
   }
 
   // Eagerly load room + all sprite sheets (incl. rear Gus, family sheets, foreground cut-outs)
@@ -801,27 +872,47 @@ export function createRoomRenderer({
     loadImage(`fg:${key}`, fg.file);
   }
 
-  // Also fetch atlas.json in background to sync exact anchors
-  if (typeof fetch === 'function') {
-    fetch(`${spritesBaseUrl}/atlas.json${assetQuery}`)
-      .then((r) => (r.ok ? r.json() : null))
+  // Also fetch atlas.json in background to sync exact anchors. Same failure mode as the
+  // images (a failed fetch left the optional walk/sleep sheets unloaded forever), so it
+  // retries on the same schedule. DEFAULT_ATLAS covers the room until it arrives.
+  let atlasAttempts = 0;
+  let atlasTimer = null;
+  function fetchAtlas() {
+    if (isDestroyed) return;
+    atlasAttempts += 1;
+    const retry = () => {
+      if (isDestroyed) return;
+      atlasTimer = setTimer(fetchAtlas, assetRetryDelay(atlasAttempts).delayMs);
+    };
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const abortTimer = ctl ? setTimer(() => ctl.abort(), ASSET_RETRY.loadTimeoutMs) : null;
+    fetch(`${spritesBaseUrl}/atlas.json${assetQuery}`, ctl ? { signal: ctl.signal } : undefined)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`atlas ${r.status}`))))
       .then((data) => {
-        if (!isDestroyed && data && data.room && data.sheets) {
-          atlas = data;
-          // M4C optional sheets (gus_sleep, gus_walk, ray_walk) load once the atlas lists them.
-          for (const key of OPTIONAL_SHEETS) {
-            const file = data.sheets[key]?.file;
-            if (typeof file === 'string' && file && !images[key]) loadImage(key, file);
-          }
-          if (typeof onAtlasLoad === 'function') {
-            try { onAtlasLoad(atlas); } catch {}
-          }
+        if (isDestroyed) return;
+        if (!(data && data.room && data.sheets)) return retry();
+        atlas = data;
+        // M4C optional sheets (gus_sleep, gus_walk, ray_walk) load once the atlas lists them.
+        for (const key of OPTIONAL_SHEETS) {
+          const file = data.sheets[key]?.file;
+          if (typeof file === 'string' && file) loadImage(key, file);
+        }
+        if (typeof onAtlasLoad === 'function') {
+          try { onAtlasLoad(atlas); } catch {}
         }
       })
-      .catch(() => {});
+      .catch(retry)
+      .finally(() => { if (abortTimer !== null) clearTimer(abortTimer); });
   }
+  if (typeof fetch === 'function' && gated) fetchAtlas();
 
   function triggerVhsRewind(nowMs = Date.now()) {
+    if (!isRoomReady()) {
+      // The loading screen is up: hold the rewind and play it once the room is drawn.
+      pendingRewind = true;
+      emitAssetStatus();
+      return;
+    }
     const duration = prefersReducedMotion() ? VHS_REDUCED_DURATION_MS : VHS_DURATION_MS;
     vhsStartedMs = nowMs;
     vhsUntilMs = nowMs + duration;
@@ -833,6 +924,10 @@ export function createRoomRenderer({
   }
 
   function triggerMemoryRecall(reason = 'memory_recalled', nowMs = Date.now()) {
+    if (!isRoomReady()) {
+      pendingRecallReason = reason;
+      return;
+    }
     notebookRecallStartedMs = nowMs;
     notebookRecallUntilMs = nowMs + NOTEBOOK_RECALL_DURATION_MS;
     notebookReasonLabel = reason;
@@ -1520,6 +1615,13 @@ export function createRoomRenderer({
     } else {
       ctx.fillStyle = '#2c180c';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (gated) {
+        // Loading gate: room.png is not ready, so draw NOTHING else. No props, characters,
+        // occluders or tints over a blank room, and the movement simulation stays put.
+        ctx.restore();
+        rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
     }
 
     // 2. Continuous fireplace animation (4 frames @ 6.5 fps; plays backward during rewind),
@@ -1640,8 +1742,11 @@ export function createRoomRenderer({
     getGusHeadAnchor: () => movement.getGusHeadAnchor(),
     getMovementSnapshot: () => lastSnapshot || movement.getSnapshot(),
     triggerRayTrip: () => movement.triggerRayTrip(),
+    getAssetStatus,
     getStateSummary() {
       return {
+        isLoading: !isRoomReady(),
+        rewindPending: pendingRewind,
         gusAnim,
         movement: lastSnapshot || movement.getSnapshot(),
         pieStage,
@@ -1652,6 +1757,8 @@ export function createRoomRenderer({
     },
     destroy() {
       isDestroyed = true;
+      if (loader) loader.destroy();
+      if (atlasTimer !== null) clearTimer(atlasTimer);
       if (rafId !== null) cancelAnimationFrame(rafId);
       canvas.removeEventListener('click', handleCanvasClick);
     },

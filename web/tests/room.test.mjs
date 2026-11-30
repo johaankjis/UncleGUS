@@ -867,8 +867,9 @@ describe('M4D: a deploy can never run stale cached modules (versioned module gra
     assert.equal(assetVersionQuery('not a url'), '');
     assert.equal(assetVersionQuery(), '', 'tests import room.js unversioned');
     const src = readFileSync(join(M4D_WEB_DIR, 'room.js'), 'utf8');
-    assert.match(src, /img\.src = `\$\{spritesBaseUrl\}\/\$\{filename\}\$\{assetQuery\}`/);
-    assert.match(src, /fetch\(`\$\{spritesBaseUrl\}\/atlas\.json\$\{assetQuery\}`\)/);
+    // M6 hotfix: images go through the retrying loader, still under the versioned URL.
+    assert.match(src, /loader\.load\(key, `\$\{spritesBaseUrl\}\/\$\{filename\}\$\{assetQuery\}`\)/);
+    assert.match(src, /fetch\(`\$\{spritesBaseUrl\}\/atlas\.json\$\{assetQuery\}`/);
   });
 
   it('without build.json (request fails) the app still boots, unversioned', async () => {

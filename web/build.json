@@ -1,8 +1,9 @@
 {
-  "id": "7f9dd764c0a54b3b",
+  "id": "bd341d2b2f194d96",
   "modules": [
     "api.js",
     "app/contract.js",
+    "asset_loader.js",
     "dialogue/dialogue.js",
     "dialogue/family.js",
     "dialogue/suggestions.js",

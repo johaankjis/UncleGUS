@@ -339,6 +339,61 @@
   .mock-strip .pixel-btn { font-size: 9px; padding: 4px 5px; }
 }
 
+/* ------------------------------------------------------------------ loading screen (M6 hotfix) */
+/* Covers the room (canvas, hotspots, bubbles) until room.png is ready; the HUD stays usable. */
+.room-loading {
+  position: absolute;
+  inset: 0;
+  z-index: calc(var(--z-hotspot) + 5); /* above the room + hotspots, below the HUD and books */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.7rem;
+  padding: 1.5rem;
+  text-align: center;
+  cursor: default;
+  font-family: var(--font-ui);
+  color: #ffe9c4;
+  background:
+    repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.16) 0 2px, rgba(0, 0, 0, 0) 2px 6px),
+    radial-gradient(ellipse at 50% 45%, #5a2d14 0%, #2c180c 62%, #170b05 100%);
+}
+.room-loading[hidden] { display: none; }
+.room-loading-art { display: flex; gap: 10px; margin-bottom: 0.4rem; }
+.room-loading-leaf {
+  width: 18px;
+  height: 18px;
+  background: #e2812a;
+  box-shadow: inset -4px -4px 0 rgba(0, 0, 0, 0.28), inset 4px 4px 0 rgba(255, 255, 255, 0.2), 0 0 0 3px #170b05;
+  image-rendering: pixelated;
+  animation: roomLoadingHop 1.25s steps(2, end) infinite;
+}
+.room-loading-leaf:nth-child(2) { background: #c0392b; animation-delay: 0.25s; }
+.room-loading-leaf:nth-child(3) { background: #f2c14e; animation-delay: 0.5s; }
+.room-loading-leaf:nth-child(4) { background: #8a4b1f; animation-delay: 0.75s; }
+.room-loading-leaf:nth-child(5) { background: #d9642b; animation-delay: 1s; }
+@keyframes roomLoadingHop {
+  0%, 60% { transform: translateY(0); opacity: 0.55; }
+  61%, 100% { transform: translateY(-8px); opacity: 1; }
+}
+.room-loading-title {
+  margin: 0;
+  font-size: clamp(1.1rem, 3.2vw, 1.9rem);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-shadow: 3px 3px 0 #170b05;
+}
+.room-loading-sub { margin: 0; max-width: 34ch; font-size: 0.95rem; color: #e8c99a; text-shadow: 2px 2px 0 #170b05; }
+/* The room is not there yet: nothing that points at it may show through or be clicked. */
+.scene.is-room-loading .hotspot-layer,
+.scene.is-room-loading .speech-bubble,
+.scene.is-room-loading .family-bubble,
+.scene.is-room-loading .prop-hud { visibility: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  .room-loading-leaf { animation: none; opacity: 1; }
+}
+
 /* ------------------------------------------------------------------ VHS rewind overlay (ported from M4) */
 .vhs-rewind-overlay {
   position: absolute;

@@ -23,6 +23,21 @@ import { createFamilyScheduler } from '../dialogue/family.js';
 const HOTSPOT_IDS = Object.keys(HOTSPOTS);
 const FAMILY_TICK_MS = 250;
 
+/** Loading-screen copy per asset phase (pure; see room.getAssetStatus().phase). */
+export function loadingCopy(phase) {
+  if (phase === 'retrying') {
+    return { title: 'Still setting the table…', sub: 'The dining room is slow to wake. Trying again.' };
+  }
+  if (phase === 'stalled') {
+    return {
+      title: 'The dining room is taking its time',
+      sub: 'Uncle Gus keeps trying on his own. No need to refresh.',
+    };
+  }
+  if (phase === 'ready') return { title: '', sub: '' };
+  return { title: 'Setting the table…', sub: 'Uncle Gus is lighting the fire.' };
+}
+
 export function createScene({ root, store, panels, actions, dialogue = null }) {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
@@ -58,6 +73,35 @@ export function createScene({ root, store, panels, actions, dialogue = null }) {
     '<span class="vhs-osd-time">SP 0:00</span></div>' +
     '<div class="vhs-osd vhs-osd-bottom">&#9664;&#9664; REWIND — restoring checkpoint</div>';
   root.appendChild(vhsOverlay);
+
+  // Loading screen (M6 hotfix): covers the room until room.png has really loaded, so
+  // nobody ever floats over a blank background. Text only via textContent.
+  const loading = el('div', 'room-loading');
+  loading.setAttribute('role', 'status');
+  loading.setAttribute('aria-live', 'polite');
+  const loadingArt = el('div', 'room-loading-art');
+  loadingArt.setAttribute('aria-hidden', 'true');
+  for (let i = 0; i < 5; i += 1) loadingArt.appendChild(el('span', 'room-loading-leaf'));
+  const loadingTitle = el('p', 'room-loading-title');
+  const loadingSub = el('p', 'room-loading-sub');
+  loading.append(loadingArt, loadingTitle, loadingSub);
+  root.appendChild(loading);
+  let loadingPhase = null;
+  function applyAssetStatus(status) {
+    const phase = status && !status.ready ? status.phase : 'ready';
+    if (phase === loadingPhase) return; // aria-live: only speak when the phase changes
+    loadingPhase = phase;
+    const copy = loadingCopy(phase);
+    loading.dataset.phase = phase;
+    root.classList.toggle('is-room-loading', phase !== 'ready');
+    if (phase === 'ready') {
+      loading.hidden = true;
+      return;
+    }
+    loadingTitle.textContent = copy.title;
+    loadingSub.textContent = copy.sub;
+    loading.hidden = false;
+  }
 
   // HUD pills: notebook glow + pie stage (driven by room.js)
   const notebookIndicator = el('span', 'prop-pill notebook-pill');
@@ -161,7 +205,9 @@ export function createScene({ root, store, panels, actions, dialogue = null }) {
     vhsOverlayEl: vhsOverlay,
     notebookIndicatorEl: notebookIndicator,
     pieStageIndicatorEl: pieIndicator,
+    onAssetStatus: applyAssetStatus,
   });
+  applyAssetStatus(room.getAssetStatus());
 
   // ---------------------------------------------------------------- pan + layout
   let pan = { x: 0, y: 0 };
@@ -344,7 +390,9 @@ export function createScene({ root, store, panels, actions, dialogue = null }) {
     return Boolean(
       conversationSurfaceOpen() ||
       doc.hidden ||
-      (summary && (summary.isRewinding || summary.isNotebookGlowing))
+      // Loading counts as a pause: nobody chats over the loading screen, and a deferred
+      // rewind (rewindPending) must play before the family reacts to it.
+      (summary && (summary.isLoading || summary.rewindPending || summary.isRewinding || summary.isNotebookGlowing))
     );
   }
 
