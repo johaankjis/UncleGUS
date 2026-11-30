@@ -68,3 +68,9 @@
 * [`REPRODUCE.md`](REPRODUCE.md) — exact commands: local run, tests, offline rehearsal, real Sprite deploy, demo
 * [`DEMO_RECORDING_RUNBOOK.md`](DEMO_RECORDING_RUNBOOK.md) — shot list for the screen recording
 * [`M5_CONTRACT.md`](M5_CONTRACT.md) — the frozen M5 contract (demo soul isolation, `demo_m5.py` proofs D1–D12)
+
+## Submission (M7)
+
+* [`README`](../README.md): the judge-facing overview, with the demo video (<https://youtu.be/XksJAykiFkk>), screenshots, architecture, and real vs. simulated
+* [`images/`](images/): README screenshots, captured read-only from the deployed app on the private demo Sprite
+* [`evidence/`](evidence/): the verified Sprite validation (M3A) and checkpoint/restore demo (M5) reports

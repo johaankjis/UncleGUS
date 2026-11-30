@@ -1,5 +1,7 @@
 # 11 : Demo video and submission
 
+> **Planning document.** The shipped submission (the final demo video, connectors and real vs. simulated) is in the [`README`](../README.md). Pushover, Resend delivery and Exa were not built: email is mock-only.
+
 ## Deadline
 
 **Sunday Nov 29, 2026, 11:59 PM PST** = Monday 2:59 AM ET. Aim to submit by 9 PM ET Sunday.
