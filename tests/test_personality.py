@@ -131,3 +131,10 @@ def test_shook_mood_modifier_stays_specific_and_anti_reinvention():
     assert "specifically" in modifier
     assert "refuse to repeat sent invites" in modifier
     assert "never" in modifier and "invent" in modifier  # no invented erased events
+
+
+def test_persona_forbids_inventing_plan_or_family_facts():
+    from gus.brain import PERSONA
+    low = PERSONA.lower()
+    assert "never invent" in low and "guests" in low and "who brings what" in low
+    assert "say so" in low or "don't know" in low or "do not know" in low
