@@ -844,7 +844,7 @@ describe('M4D: a deploy can never run stale cached modules (versioned module gra
     for (const url of m4dModuleUrls(page)) assert.ok(url.endsWith(`?v=${build.id}`), `${url} is not versioned`);
     for (const mod of build.modules) assert.equal(page.imports[`./${mod}`], `./${mod}?v=${build.id}`);
     // stylesheets move to versioned URLs too, and the unversioned ones are dropped
-    assert.deepEqual(page.styles.sort(), ['panels/panels.css', 'scene/scene.css', 'styles/base.css'].map((h) => `${h}?v=${build.id}`));
+    assert.deepEqual(page.styles.sort(), ['dialogue/dialogue.css', 'panels/panels.css', 'scene/scene.css', 'styles/base.css'].map((h) => `${h}?v=${build.id}`));
     assert.ok(page.links.every((l) => l.removed));
   });
 

@@ -1,6 +1,9 @@
 // web/scene/scene.js — Worker A. The immersive pixel-art room IS the application.
 // Full-viewport Canvas room + interactive hotspots + game-style HUD + speech
 // bubble + VHS rewind overlay + offline mock controls.
+// M6: Gus's bubble speaks each utterance once (web/dialogue/utterance.js), clicking Gus
+// opens the RPG dialogue box, and the family speaks scripted lines above their heads
+// (web/dialogue/family.js: never the network, never the backend).
 import { createRoomRenderer, ROOM_WIDTH, ROOM_HEIGHT } from '../room.js';
 import { HOTSPOTS, PANEL_IDS } from '../app/contract.js';
 import {
@@ -13,11 +16,14 @@ import {
   truncateSpeech,
   computeHudStatus,
 } from './geometry.js';
+import { isSpeakerAvailable, speakerViewportAnchor } from './speakers.js';
+import { createUtteranceTracker, readingDurationMs } from '../dialogue/utterance.js';
+import { createFamilyScheduler } from '../dialogue/family.js';
 
 const HOTSPOT_IDS = Object.keys(HOTSPOTS);
-const CHAT_BUBBLE_MS = 9000;
+const FAMILY_TICK_MS = 250;
 
-export function createScene({ root, store, panels, actions }) {
+export function createScene({ root, store, panels, actions, dialogue = null }) {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   const reducedQuery = win.matchMedia('(prefers-reduced-motion: reduce)');
@@ -74,7 +80,9 @@ export function createScene({ root, store, panels, actions }) {
     b.setAttribute('aria-label', h.label);
     b.addEventListener('click', () => {
       if (id === 'notebook') room.triggerMemoryRecall('notebook_clicked');
-      panels.open(h.panel, { page: h.page ?? null, source: 'hotspot' });
+      // M6: Gus opens his dialogue box; the chat book stays its "History".
+      if (h.dialogue && dialogue) dialogue.open({ source: 'hotspot' });
+      else panels.open(h.panel, { page: h.page ?? null, source: 'hotspot' });
     });
     b.addEventListener('focus', () => {
       const r = room.getHotspotRects()[id];
@@ -93,11 +101,25 @@ export function createScene({ root, store, panels, actions }) {
   bubble.type = 'button';
   const bubbleText = el('span', 'speech-bubble-text');
   bubble.appendChild(bubbleText);
-  bubble.setAttribute('aria-label', 'What Uncle Gus is saying — opens chat');
-  bubble.addEventListener('click', () => panels.open('chat', { page: null, source: 'bubble' }));
+  bubble.setAttribute('aria-label', 'What Uncle Gus is saying — talk to him');
+  bubble.tabIndex = -1; // focusable only while it is on screen
+  bubble.setAttribute('aria-hidden', 'true');
+  bubble.addEventListener('click', () => {
+    if (dialogue) dialogue.open({ source: 'bubble' });
+    else panels.open('chat', { page: null, source: 'bubble' });
+  });
   const bubbleTail = el('span', 'speech-bubble-tail');
   bubble.appendChild(bubbleTail);
   root.appendChild(bubble);
+
+  // Family line (M6): a small name-tagged caption above whoever is speaking. Decoration
+  // only: not a control, and never announced as conversation.
+  const familyBubble = el('div', 'family-bubble');
+  familyBubble.setAttribute('aria-live', 'off');
+  const familyName = el('span', 'family-bubble-name');
+  const familyText = el('span', 'family-bubble-text');
+  familyBubble.append(familyName, familyText);
+  root.appendChild(familyBubble);
 
   // HUD
   const hud = el('header', 'hud');
@@ -179,6 +201,7 @@ export function createScene({ root, store, panels, actions }) {
       b.style.height = `${v.height}px`;
     }
     positionBubble();
+    positionFamilyBubble();
   }
 
   function positionBubble() {
@@ -241,9 +264,12 @@ export function createScene({ root, store, panels, actions }) {
   root.addEventListener('pointerup', onPointerUp);
   root.addEventListener('pointercancel', onPointerUp);
 
-  // ---------------------------------------------------------------- store wiring
-  let chatOverrideUntil = 0;
-  let chatTimer = 0;
+  // ---------------------------------------------------------------- Gus's bubble (M6 §2.3)
+  // One utterance, typed once, dismissed after a reading time. The tracker decides
+  // whether a polled state carries something new; identical polls change nothing.
+  const utterances = createUtteranceTracker();
+  let bubbleVisible = false;
+  let bubbleTimer = 0; // the ONE dismiss timer
   let typeTimer = 0;
   let typeText = '';
 
@@ -251,39 +277,112 @@ export function createScene({ root, store, panels, actions }) {
     if (typeTimer) { win.clearInterval(typeTimer); typeTimer = 0; }
   }
 
-  function setBubbleText(text, { typeIn = true } = {}) {
-    const full = truncateSpeech(text);
+  function hideBubble() {
     stopTyping();
-    if (!typeIn || prefersReducedMotion() || !full) {
-      bubbleText.textContent = full;
-      bubble.classList.add('is-visible');
-      typeText = '';
-      return;
+    if (bubbleTimer) { win.clearTimeout(bubbleTimer); bubbleTimer = 0; }
+    if (bubbleVisible && doc.activeElement === bubble && hotspotButtons.gus) {
+      hotspotButtons.gus.focus({ preventScroll: true }); // never strand keyboard focus
     }
-    let shown = 0;
-    bubble.classList.add('is-visible');
-    bubbleText.textContent = '';
-    typeText = full;
-    typeTimer = win.setInterval(() => {
-      shown += 2;
-      if (shown >= typeText.length) {
-        stopTyping();
-        bubbleText.textContent = typeText;
-        return;
-      }
-      bubbleText.textContent = typeText.slice(0, shown);
-    }, 24);
+    bubbleVisible = false;
+    bubble.classList.remove('is-visible');
+    bubble.tabIndex = -1;
+    bubble.setAttribute('aria-hidden', 'true');
   }
 
-  function updateFromVm(vm) {
+  function speak(utterance) {
+    const full = truncateSpeech(utterance.text);
+    if (!full) return;
+    stopTyping();
+    if (bubbleTimer) win.clearTimeout(bubbleTimer);
+    bubbleVisible = true;
+    bubble.dataset.utterance = utterance.key;
+    bubble.classList.add('is-visible');
+    bubble.tabIndex = 0;
+    bubble.removeAttribute('aria-hidden');
+    bubbleTimer = win.setTimeout(hideBubble, readingDurationMs(full));
+    if (prefersReducedMotion()) {
+      bubbleText.textContent = full;
+      typeText = '';
+    } else {
+      let shown = 0;
+      bubbleText.textContent = '';
+      typeText = full;
+      typeTimer = win.setInterval(() => {
+        shown += 2;
+        if (shown >= typeText.length) {
+          stopTyping();
+          bubbleText.textContent = typeText;
+          return;
+        }
+        bubbleText.textContent = typeText.slice(0, shown);
+      }, 24);
+    }
+    familyTick(); // Gus always wins: drop a family line right away
+  }
+
+  /** The conversation is on screen somewhere else (dialogue box or a book). */
+  function conversationSurfaceOpen() {
+    return Boolean((dialogue && dialogue.isOpen()) || panels.getOpen());
+  }
+
+  function updateFromVm(vm, state) {
     if (!vm) return;
     moodBadge.textContent = vm.moodMeta.badgeText;
     brainBadge.textContent = vm.brain.badgeText;
     memBadge.textContent = vm.rollback?.detected ? '◀ rolled back · memory intact' : vm.memory.badgeText;
     memBadge.classList.toggle('is-rollback', Boolean(vm.rollback?.detected));
-    const now = Date.now();
-    if (now >= chatOverrideUntil) setBubbleText(vm.speech);
+    const seen = utterances.observe(state, { suppressed: conversationSurfaceOpen(), fallbackText: vm.speech });
+    if (seen.speak) speak(seen.utterance);
   }
+
+  // ---------------------------------------------------------------- family lines (M6 §2.2)
+  const family = createFamilyScheduler();
+  let familyLine = null;
+
+  function familyPaused() {
+    const summary = typeof room.getStateSummary === 'function' ? room.getStateSummary() : null;
+    return Boolean(
+      conversationSurfaceOpen() ||
+      doc.hidden ||
+      (summary && (summary.isRewinding || summary.isNotebookGlowing))
+    );
+  }
+
+  function movementSnapshot() {
+    return typeof room.getMovementSnapshot === 'function' ? room.getMovementSnapshot() : null;
+  }
+
+  function positionFamilyBubble() {
+    if (!familyLine) return;
+    const pt = speakerViewportAnchor(familyLine.speaker, movementSnapshot(), layout, pan.x, pan.y);
+    const half = Math.min(110, (layout.viewportW - 16) / 2);
+    const x = Math.min(Math.max(pt.x, half + 8), layout.viewportW - half - 8);
+    familyBubble.style.left = `${x}px`;
+    familyBubble.style.top = `${Math.max(72, pt.y)}px`;
+  }
+
+  function familyTick() {
+    const snap = movementSnapshot();
+    const line = family.tick({
+      paused: familyPaused(),
+      gusSpeaking: bubbleVisible || store.isSending(),
+      available: (id) => Boolean(snap) && isSpeakerAvailable(id, snap, layout, pan.x, pan.y),
+    });
+    if ((line ? line.id : null) === (familyLine ? familyLine.id : null)) return;
+    familyLine = line;
+    if (!line) {
+      familyBubble.classList.remove('is-visible');
+      return;
+    }
+    familyBubble.dataset.speaker = line.speaker;
+    familyBubble.dataset.kind = line.kind;
+    familyName.textContent = line.name;
+    familyText.textContent = line.text;
+    positionFamilyBubble();
+    familyBubble.classList.add('is-visible');
+  }
+  const familyTimer = win.setInterval(familyTick, FAMILY_TICK_MS);
+  win.__family = family; // debugging + browser checks (setConfig shortens the intervals)
 
   function applyConnection(conn, vm) {
     const status = computeHudStatus(vm, conn);
@@ -307,7 +406,8 @@ export function createScene({ root, store, panels, actions }) {
       if (lastGusPlacement !== null && placement !== lastGusPlacement) panFollowGus();
       lastGusPlacement = placement;
       applyLayout();
-      updateFromVm(ev.vm);
+      updateFromVm(ev.vm, ev.state);
+      family.observeState(ev.state);
       applyConnection(store.getConnection(), ev.vm);
       if (mockStripEl && ev.state?.mood) {
         mockStripEl.querySelectorAll('[data-mood]').forEach((b) => {
@@ -319,23 +419,11 @@ export function createScene({ root, store, panels, actions }) {
       else if (ev.name === 'recall') room.triggerMemoryRecall(ev.reason || 'fx');
     } else if (ev.type === 'connection') {
       applyConnection(ev.connection, store.getViewModel());
-    } else if (ev.type === 'history') {
-      const lastGus = [...ev.messages].reverse().find((m) => m.role === 'gus');
-      if (lastGus) {
-        const now = Date.now();
-        if (now >= chatOverrideUntil) {
-          setBubbleText(truncateSpeech(lastGus.text));
-          chatOverrideUntil = now + CHAT_BUBBLE_MS;
-          win.clearTimeout(chatTimer);
-          chatTimer = win.setTimeout(() => {
-            if (Date.now() >= chatOverrideUntil) {
-              const vm = store.getViewModel();
-              if (vm) setBubbleText(vm.speech);
-            }
-          }, CHAT_BUBBLE_MS + 250);
-        }
-      }
+    } else if (ev.type === 'sending') {
+      if (ev.sending) familyTick(); // the user is talking to Gus: the family hushes
     }
+    // 'history' is deliberately not a bubble source: the reply reaches the room once,
+    // through state.speech + last_chat_at. Loading history must never replay old lines.
   });
 
   const unsubPanels = panels.subscribe((_ev, snap) => {
@@ -344,7 +432,17 @@ export function createScene({ root, store, panels, actions }) {
       panelButtons[id].classList.toggle('is-active', active);
       panelButtons[id].setAttribute('aria-pressed', active ? 'true' : 'false');
     }
+    if (snap) hideBubble(); // the book has the conversation now; nothing replays on close
+    familyTick();
   });
+
+  const unsubDialogue = dialogue
+    ? dialogue.subscribe((ev) => {
+        if (ev.type === 'open') hideBubble();
+        root.classList.toggle('has-dialogue', dialogue.isOpen());
+        familyTick();
+      })
+    : () => {};
 
   // ---------------------------------------------------------------- resize
   const onResize = () => {
@@ -374,7 +472,10 @@ export function createScene({ root, store, panels, actions }) {
 
   // ---------------------------------------------------------------- init
   const vm0 = store.getViewModel();
-  if (vm0) updateFromVm(vm0);
+  if (vm0) {
+    updateFromVm(vm0, store.getState());
+    family.observeState(store.getState());
+  }
   applyConnection(store.getConnection(), vm0);
   layoutNow();
   panFollowGus();
@@ -382,8 +483,9 @@ export function createScene({ root, store, panels, actions }) {
 
   return {
     destroy() {
-      stopTyping();
-      win.clearTimeout(chatTimer);
+      hideBubble();
+      win.clearInterval(familyTimer);
+      unsubDialogue();
       win.removeEventListener('resize', onResize);
       if (followRaf !== null && typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(followRaf);
       root.removeEventListener('pointerdown', onPointerDown);

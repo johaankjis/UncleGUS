@@ -215,6 +215,8 @@
   clip-path: polygon(0 0, 100% 0, 100% 100%, 55% 100%, 50% calc(100% + var(--px)), 45% 100%, 0 100%);
 }
 .speech-bubble.is-visible { opacity: 1; }
+/* M6: an utterance is dismissed after its reading time; a dismissed bubble is not a target. */
+.speech-bubble:not(.is-visible) { pointer-events: none; }
 .speech-bubble-tail {
   position: absolute;
   bottom: calc(var(--px) * -1);
@@ -225,6 +227,61 @@
   box-shadow: 0 0 0 var(--px) var(--c-ink);
   clip-path: polygon(0 0, 100% 0, 100% 100%, 200% 100%);
 }
+
+/* ------------------------------------------------------------------ family lines (M6)
+   A dark, name-tagged caption above the speaker: deliberately unlike Gus's parchment
+   bubble, and never a control (pointer-events: none). */
+.family-bubble {
+  position: absolute;
+  z-index: var(--z-bubble);
+  transform: translate(-50%, -100%);
+  width: max-content;
+  max-width: min(220px, calc(100vw - 16px));
+  padding: 9px 10px 6px;
+  background: rgba(27, 18, 12, 0.94);
+  color: var(--c-parchment);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.2s steps(3), visibility 0s linear 0.2s;
+  box-shadow: 0 0 0 2px var(--family-accent, var(--c-gold)), 3px 3px 0 2px rgba(0, 0, 0, 0.45);
+}
+.family-bubble.is-visible {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.2s steps(3);
+}
+.family-bubble::after { /* little pixel pointer toward the speaker */
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -8px;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  background: var(--family-accent, var(--c-gold));
+}
+.family-bubble-name {
+  position: absolute;
+  top: -9px;
+  left: 6px;
+  padding: 1px 6px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--c-night);
+  background: var(--family-accent, var(--c-gold));
+}
+.family-bubble-text { display: block; }
+.family-bubble[data-speaker="lisa"] { --family-accent: var(--c-sage); }
+.family-bubble[data-speaker="june"] { --family-accent: #d9a5c4; }
+.family-bubble[data-speaker="ray"] { --family-accent: var(--c-frost); }
 
 /* ------------------------------------------------------------------ prop pills */
 .prop-hud {
@@ -382,4 +439,5 @@
     filter: contrast(1.1) saturate(1.1);
   }
   .speech-bubble { transition: none; }
+  .family-bubble, .family-bubble.is-visible { transition: none; }
 }

@@ -21,7 +21,9 @@ export const BODY_PAGES = Object.freeze(['stomach', 'temper', 'heartbeat']);
 
 /** Room objects -> the overlay they open. Worker A places the hotspots; Worker B renders the panels. */
 export const HOTSPOTS = Object.freeze({
-  gus: Object.freeze({ panel: 'chat', label: 'Talk to Uncle Gus' }),
+  // M6: `dialogue: true` -> clicking Gus opens the RPG dialogue box (DialogueController);
+  // `panel` stays the book that holds the full conversation history (its "History" link).
+  gus: Object.freeze({ panel: 'chat', dialogue: true, label: 'Talk to Uncle Gus' }),
   notebook: Object.freeze({ panel: 'memory', label: "Gus's notebook (memory)" }),
   pie: Object.freeze({ panel: 'body', page: 'stomach', label: 'Pumpkin pie (stomach / disk)' }),
   fireplace: Object.freeze({ panel: 'body', page: 'temper', label: 'Fireplace (temper / CPU)' }),
@@ -31,10 +33,10 @@ export const HOTSPOTS = Object.freeze({
 
 /**
  * Layering (also exposed as CSS custom properties in web/styles/base.css):
- *   --z-scene 0 (room canvas) < --z-hotspot 10 < --z-hud 20 < --z-bubble 30
+ *   --z-scene 0 (room canvas) < --z-hotspot 10 < --z-hud 20 < --z-bubble 30 < --z-dialogue 50 (M6)
  *   < --z-book 100 (overlay + backdrop) < --z-vhs 200 (pointer-events: none) < --z-toast 300
  */
-export const Z = Object.freeze({ scene: 0, hotspot: 10, hud: 20, bubble: 30, book: 100, vhs: 200, toast: 300 });
+export const Z = Object.freeze({ scene: 0, hotspot: 10, hud: 20, bubble: 30, dialogue: 50, book: 100, vhs: 200, toast: 300 });
 
 function isPanelId(id) {
   return PANEL_IDS.includes(id);
@@ -109,6 +111,61 @@ export function createPanelController() {
     toggle,
     setPage,
     getOpen: () => (current ? { ...current } : null),
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+}
+
+/**
+ * DialogueController (M6): is Gus's RPG dialogue box open? It is not a book: the room
+ * stays visible and usable behind it. main.js keeps it exclusive with the books
+ * (opening one closes the other).
+ *
+ *   open({ source? })           -> true; emits 'open' (no-op when already open)
+ *       source: 'hotspot' | 'bubble' | 'hud' | 'keyboard' | string
+ *   close({ restoreFocus? })    -> emits 'close' (no-op when closed). restoreFocus (default
+ *       true) tells the dialogue view whether to send focus back to where it was.
+ *   toggle(opts), isOpen(), getState() -> { open, source }
+ *   subscribe(fn)               -> unsubscribe(); fn({ type: 'open' | 'close', source, restoreFocus })
+ */
+export function createDialogueController() {
+  let open = false;
+  let source = null;
+  const listeners = new Set();
+
+  function emit(event) {
+    for (const fn of [...listeners]) {
+      try { fn(event); } catch (err) { console.error('[dialogue] listener failed', err); }
+    }
+  }
+
+  function openDialogue({ source: src = 'unknown' } = {}) {
+    if (open) return true;
+    open = true;
+    source = src;
+    emit({ type: 'open', source, restoreFocus: false });
+    return true;
+  }
+
+  function closeDialogue({ restoreFocus = true } = {}) {
+    if (!open) return;
+    const previous = source;
+    open = false;
+    source = null;
+    emit({ type: 'close', source: previous, restoreFocus: Boolean(restoreFocus) });
+  }
+
+  return {
+    open: openDialogue,
+    close: closeDialogue,
+    toggle(opts = {}) {
+      if (open) { closeDialogue(); return false; }
+      return openDialogue(opts);
+    },
+    isOpen: () => open,
+    getState: () => ({ open, source }),
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -219,7 +276,9 @@ export function createAppStore({ mapViewModel = null } = {}) {
 export const ACTIONS_DOC = 'see comment above';
 
 /** Scene factory signature (Worker A, web/scene/scene.js):
- *    export function createScene({ root, store, panels, actions }) -> { destroy() }
+ *    export function createScene({ root, store, panels, actions, dialogue }) -> { destroy() }
+ *  Dialogue factory signature (M6, web/dialogue/dialogue.js):
+ *    export function createDialogue({ root, store, panels, actions, dialogue }) -> { destroy() }
  *  Panels factory signature (Worker B, web/panels/panels.js):
  *    export function createPanels({ root, store, panels, actions }) -> { destroy() }
  */

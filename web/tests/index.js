@@ -11,3 +11,6 @@ import './scene.test.mjs';
 import './m3b_planning.test.mjs';
 import './scene_world.test.mjs';
 import './movement.test.mjs';
+import './family.test.mjs';
+import './utterance.test.mjs';
+import './dialogue.test.mjs';

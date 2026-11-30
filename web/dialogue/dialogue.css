@@ -1,0 +1,225 @@
+/* web/dialogue/dialogue.css — M6: Gus's RPG-style dialogue box.
+   Sits in #dialogue-root (z --z-dialogue: above the room, HUD and bubbles, below the
+   books). Only the box takes pointer events: the room behind it stays usable. */
+
+.gus-dialogue {
+  position: absolute;
+  left: 50%;
+  bottom: calc(12px + var(--safe-bottom));
+  transform: translateX(-50%);
+  width: min(720px, calc(100vw - 20px));
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 12px 12px 10px;
+  pointer-events: auto;
+  color: var(--c-parchment);
+  font-family: var(--font-ui);
+  background: linear-gradient(180deg, rgba(58, 36, 22, 0.97), rgba(27, 18, 12, 0.97));
+  /* chunky pixel frame: ink, gold, ink */
+  box-shadow:
+    0 0 0 var(--px) var(--c-leather-dark),
+    0 0 0 calc(var(--px) * 1.5) var(--c-gold),
+    0 0 0 calc(var(--px) * 2.5) var(--c-night),
+    0 10px 0 calc(var(--px) * 2.5) rgba(0, 0, 0, 0.35);
+}
+.gus-dialogue:focus { outline: none; }
+.gus-dialogue.is-opening { animation: gdRise 0.18s steps(4) both; }
+@keyframes gdRise {
+  from { opacity: 0; transform: translate(-50%, 16px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+/* ------------------------------------------------------------------ portrait */
+.gd-portrait {
+  flex: 0 0 auto;
+  width: 96px;
+  height: 96px;
+  background: radial-gradient(circle at 50% 35%, #7a4a2a, var(--c-wood-dark) 75%);
+  box-shadow: 0 0 0 2px var(--c-night), 0 0 0 4px var(--c-gold);
+  overflow: hidden;
+}
+.gd-portrait-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+.gus-dialogue[data-mood="HEATED"] .gd-portrait { background: radial-gradient(circle at 50% 35%, #a8432a, #4a1810 75%); }
+.gus-dialogue[data-mood="DROWSY"] .gd-portrait,
+.gus-dialogue[data-mood="GROGGY"] .gd-portrait { background: radial-gradient(circle at 50% 35%, #46506e, #1e2338 75%); }
+.gus-dialogue[data-mood="SHOOK"] .gd-portrait { background: radial-gradient(circle at 50% 35%, #6a4a9a, #2a1846 75%); }
+
+/* ------------------------------------------------------------------ body */
+/* flex-basis 0 (not auto): the column is sized by the box, never by its content, so the
+   text field's intrinsic width is never measured. */
+.gd-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.gd-head { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.gd-name {
+  margin: 0;
+  padding: 2px 8px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--c-night);
+  background: var(--c-gold);
+  white-space: nowrap;
+}
+.gd-mood {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--c-gold-bright);
+  white-space: nowrap;
+}
+.gd-spacer { flex: 1 1 auto; }
+.gd-link {
+  appearance: none;
+  border: none;
+  border-radius: 0;
+  min-height: 26px;
+  padding: 3px 8px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--c-parchment);
+  background: rgba(0, 0, 0, 0.35);
+  box-shadow: 0 0 0 2px var(--c-leather-dark);
+  cursor: pointer;
+}
+.gd-link:hover { background: var(--c-wood); color: var(--c-gold-bright); }
+.gd-close { min-width: 28px; }
+
+.gd-you {
+  margin: 0;
+  font-size: 11px;
+  color: var(--c-parchment-dark);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gd-reply {
+  margin: 0;
+  min-height: 3.2em;
+  max-height: 6.4em;
+  overflow-y: auto;
+  padding: 7px 9px;
+  font-family: var(--font-book);
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--c-ink);
+  background: var(--c-parchment);
+  box-shadow: inset 0 0 0 2px var(--c-parchment-dark);
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.gus-dialogue[data-reply-state="thinking"] .gd-reply-text { color: var(--c-ink-soft); font-style: italic; }
+.gd-reply-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 5px;
+  font-family: var(--font-ui);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  vertical-align: middle;
+  color: #f4ecff;
+  background: #5b3a8e;
+}
+.gd-reply-tag[data-kind="lost"] { background: var(--c-cranberry); }
+
+/* ------------------------------------------------------------------ suggestions */
+.gd-suggestions { display: flex; flex-wrap: wrap; gap: 6px; }
+.gd-suggestion {
+  appearance: none;
+  border: none;
+  border-radius: 0;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 5px 8px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  text-align: left;
+  color: var(--c-ink);
+  background: var(--c-parchment-dark);
+  box-shadow: 0 0 0 2px var(--c-leather-dark), 2px 2px 0 2px rgba(0, 0, 0, 0.4);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gd-suggestion:hover:not(:disabled) { background: var(--c-gold-bright); }
+.gd-suggestion:disabled, .gd-send:disabled { opacity: 0.55; cursor: default; }
+
+/* ------------------------------------------------------------------ input row */
+.gd-form { display: flex; gap: 8px; }
+.gd-input {
+  /* An explicit width: the field never needs its intrinsic (font-metric) width. */
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 8px 9px;
+  border: none;
+  border-radius: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: nowrap;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 18px;
+  color: var(--c-parchment);
+  background: rgba(0, 0, 0, 0.45);
+  box-shadow: 0 0 0 2px var(--c-leather-dark);
+}
+.gd-input::placeholder { color: rgba(243, 226, 191, 0.55); }
+.gd-input:focus-visible { outline: 2px solid var(--c-gold-bright); outline-offset: 1px; }
+.gd-input[readonly] { opacity: 0.7; }
+.gd-send {
+  flex: 0 0 auto;
+  min-width: 64px;
+  height: 34px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 0;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--c-night);
+  background: var(--c-gold);
+  box-shadow: 0 0 0 2px var(--c-leather-dark), 2px 2px 0 2px rgba(0, 0, 0, 0.4);
+  cursor: pointer;
+}
+.gd-send:hover:not(:disabled) { background: var(--c-gold-bright); }
+.gd-error {
+  margin: 0;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: #ffe1dc;
+  background: var(--c-cranberry);
+}
+
+/* ------------------------------------------------------------------ phone */
+@media (max-width: 720px) {
+  .gus-dialogue { gap: 8px; padding: 10px 10px 8px; bottom: calc(10px + var(--safe-bottom)); }
+  .gd-portrait { width: 56px; height: 56px; }
+  .gd-reply { font-size: 14px; max-height: 5.6em; }
+  .gd-suggestion { font-size: 10px; padding: 6px 7px; min-height: 34px; } /* touch target */
+  .gd-link { min-height: 32px; }
+  .gd-input, .gd-send { height: 38px; }
+  .gd-input { font-size: 16px; padding: 10px 9px; } /* no iOS zoom on focus */
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gus-dialogue.is-opening { animation: none; }
+}

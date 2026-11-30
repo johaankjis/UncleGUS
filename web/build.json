@@ -1,8 +1,12 @@
 {
-  "id": "4c13f638939fb6fd",
+  "id": "01c68601f98aebda",
   "modules": [
     "api.js",
     "app/contract.js",
+    "dialogue/dialogue.js",
+    "dialogue/family.js",
+    "dialogue/suggestions.js",
+    "dialogue/utterance.js",
     "main.js",
     "mock.js",
     "panels/book_body.js",
@@ -18,6 +22,7 @@
     "scene/geometry.js",
     "scene/movement.js",
     "scene/scene.js",
+    "scene/speakers.js",
     "scene/world.js",
     "scheduler.js",
     "state_view.js"

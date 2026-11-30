@@ -6,9 +6,10 @@
 import { createApiClient, formatApiErrorDetail } from './api.js';
 import { decidePollAction, evaluateRequestOutcome } from './scheduler.js';
 import { MOODS, mapStateToViewModel, normalizeChatMessage, validateChatMessage } from './state_view.js';
-import { createAppStore, createPanelController, PANEL_IDS } from './app/contract.js';
+import { createAppStore, createPanelController, createDialogueController, PANEL_IDS } from './app/contract.js';
 import { createScene } from './scene/scene.js';
 import { createPanels } from './panels/panels.js';
+import { createDialogue } from './dialogue/dialogue.js';
 
 const WAKE_POLL_THROTTLE_MS = 5000;
 
@@ -20,6 +21,7 @@ export function startApp(doc = document) {
   const api = createApiClient();
   const store = createAppStore({ mapViewModel: mapStateToViewModel });
   const panels = createPanelController();
+  const dialogue = createDialogueController(); // M6: Gus's RPG dialogue box
   store._setConnection({ isMock: Boolean(api.isMock) });
 
   let currentMood = 'CONTENT';
@@ -286,8 +288,18 @@ export function startApp(doc = document) {
 
   const sceneRoot = doc.getElementById('scene-root');
   const panelRoot = doc.getElementById('panel-root');
-  createScene({ root: sceneRoot, store, panels, actions });
+  const dialogueRoot = doc.getElementById('dialogue-root');
+  createScene({ root: sceneRoot, store, panels, actions, dialogue });
   createPanels({ root: panelRoot, store, panels, actions });
+  if (dialogueRoot) createDialogue({ root: dialogueRoot, store, panels, actions, dialogue });
+
+  // M6: the dialogue box and the books are exclusive (one conversation surface at a time).
+  panels.subscribe((ev) => {
+    if (ev.type === 'open') dialogue.close({ restoreFocus: false });
+  });
+  dialogue.subscribe((ev) => {
+    if (ev.type === 'open' && panels.getOpen()) panels.close();
+  });
 
   // Global input: idle timer + wake from DROWSY / idle pause.
   window.addEventListener('click', () => recordInput(), { passive: true });
@@ -295,6 +307,10 @@ export function startApp(doc = document) {
     recordInput();
     if (e.key === 'Escape' && panels.getOpen()) {
       panels.close();
+      return;
+    }
+    if (e.key === 'Escape' && dialogue.isOpen()) {
+      dialogue.close();
       return;
     }
     const tag = e.target?.tagName;
@@ -320,7 +336,7 @@ export function startApp(doc = document) {
   loadInitialHistory();
   pollStateOnce();
 
-  const app = { store, panels, actions, PANEL_IDS };
+  const app = { store, panels, actions, dialogue, PANEL_IDS };
   if (typeof window !== 'undefined') window.__gus = app; // debugging + browser checks
   return app;
 }

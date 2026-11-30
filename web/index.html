@@ -9,11 +9,14 @@
   <link rel="stylesheet" href="styles/base.css" />
   <link rel="stylesheet" href="scene/scene.css" />
   <link rel="stylesheet" href="panels/panels.css" />
+  <link rel="stylesheet" href="dialogue/dialogue.css" />
 </head>
 <body>
-  <!-- The room IS the app. Worker A renders into #scene-root, Worker B into #panel-root. -->
+  <!-- The room IS the app. Worker A renders into #scene-root, Worker B into #panel-root;
+       M6: Gus's dialogue box renders into #dialogue-root (above the room, below the books). -->
   <div id="app" class="app">
     <div id="scene-root" class="scene-root"></div>
+    <div id="dialogue-root" class="dialogue-root"></div>
     <div id="panel-root" class="panel-root"></div>
   </div>
   <noscript>Uncle Gus needs JavaScript to open the dining room.</noscript>
