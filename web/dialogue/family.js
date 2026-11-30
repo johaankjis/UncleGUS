@@ -159,12 +159,16 @@ export function familySnapshot(state) {
 
 /**
  * Pure trigger detection between two snapshots (familySnapshot). The first snapshot of a
- * page load is only a baseline: `prev === null` never triggers, so a guest list or a
- * rollback that already existed is not announced again.
+ * page load is a baseline for guests, dishes and mood (nothing that already existed is
+ * announced), with one exception: a PENDING rollback report (`rollback.detected`, which
+ * lasts until the next service restart) makes June react, because the room replays the
+ * rewind on that same first load (room.js detectRollbackEdge). This is the case of a
+ * reload right after a real `sprite restore`.
  * @returns {{kind: string, speaker: string, data: object}[]}
  */
 export function detectFamilyTriggers(prev, next) {
-  if (!prev || !next) return [];
+  if (!next) return [];
+  if (!prev) return next.rollbackDetected ? [{ kind: 'rollback', speaker: TRIGGER_SPEAKER.rollback, data: {} }] : [];
   const out = [];
   const push = (kind, data = {}) => out.push({ kind, speaker: TRIGGER_SPEAKER[kind], data });
 

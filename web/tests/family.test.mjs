@@ -52,9 +52,17 @@ describe('M6 family: trigger mapping (state changes -> speaker)', () => {
   const snap = (over) => familySnapshot(baseState(over));
   const guest = (id, name, dish = null) => ({ id, name, email: 'x***@example.com', dish, invite: null });
 
-  it('the first snapshot is only a baseline: nothing that already existed is announced', () => {
-    const loaded = snap({ mood: 'STUFFED', plan: { guests: [guest('g1', 'Maya', 'pie')] }, rollback: { detected: true, detected_at: 't1' }, rollback_history: [{ restore_id: 'r1' }] });
+  it('the first snapshot is a baseline for guests, dishes and mood (nothing already there is announced)', () => {
+    const loaded = snap({ mood: 'STUFFED', plan: { guests: [guest('g1', 'Maya', 'pie')] }, rollback: { detected: false }, rollback_history: [{ restore_id: 'r1' }] });
     assert.deepEqual(detectFamilyTriggers(null, loaded), []);
+    assert.deepEqual(detectFamilyTriggers(loaded, loaded), []);
+  });
+
+  it('a PENDING rollback on first load makes June react (the room replays the rewind on that load)', () => {
+    const loaded = snap({ mood: 'SHOOK', plan: { guests: [guest('g1', 'Maya', 'pie')] }, rollback: { detected: true, detected_at: 't1' }, rollback_history: [{ restore_id: 'r1' }] });
+    const t = detectFamilyTriggers(null, loaded);
+    assert.deepEqual(t.map((x) => [x.kind, x.speaker]), [['rollback', 'june']]);
+    // ...once: the next identical poll does not repeat it
     assert.deepEqual(detectFamilyTriggers(loaded, loaded), []);
   });
 
